@@ -40,6 +40,7 @@ _COOL = {"until": 0.0}
 _LOCK = threading.Lock()
 _DISK = "/tmp/spy-desk-last.json"
 _BUNDLE = Path(__file__).resolve().parent / "data" / "spy_last.json"
+_SPY_FILE = Path(__file__).resolve().parent / "data" / "spy_minutes.json"
 _HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
@@ -535,6 +536,154 @@ def order_flow(closes, volumes, chain):
     }
 
 
+def _read_rows(path):
+    try:
+        rows = json.loads(path.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def record_spy_minutes(stamps, closes):
+    """Keep the actual 1-minute SPY prints. Prices only, no filled bars."""
+    rows = _read_rows(_SPY_FILE)
+    have = {row.get("t") for row in rows}
+    for stamp, price in zip(stamps or [], closes or []):
+        if not isinstance(price, (int, float)) or price <= 0 or not stamp:
+            continue
+        dt = datetime.fromtimestamp(int(stamp), ET)
+        if dt.weekday() >= 5:
+            continue
+        clock = dt.hour * 60 + dt.minute
+        if clock < 9 * 60 + 30 or clock >= 16 * 60:
+            continue
+        key = dt.strftime("%Y-%m-%dT%H:%M")
+        if key in have:
+            continue
+        rows.append({"t": key, "day": dt.strftime("%Y-%m-%d"), "min": clock - (9 * 60 + 30), "c": round(float(price), 4)})
+        have.add(key)
+    if not rows:
+        return
+    rows.sort(key=lambda row: row["t"])
+    _SPY_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _SPY_FILE.write_text(json.dumps(rows[-8000:]))
+
+
+def _range_rv(window):
+    if len(window) < 4:
+        return None
+    last = window[-1]["c"]
+    if last <= 0:
+        return None
+    span = window[-1]["min"] - window[0]["min"]
+    if span <= 0 or span > 8:
+        return None
+    width = (max(row["c"] for row in window) - min(row["c"] for row in window)) / last
+    return (width / math.sqrt(span / YEAR_MIN)) * 0.55
+
+
+def _rv_series(day_rows):
+    ordered = sorted(day_rows, key=lambda row: row["min"])
+    out = []
+    for i in range(len(ordered)):
+        window = ordered[max(0, i - 5): i + 1]
+        rv = _range_rv(window)
+        if rv is None:
+            continue
+        out.append({"min": ordered[i]["min"], "rv": r3(rv)})
+    return out
+
+
+def vol_state(live_iv):
+    bars = _read_rows(_SPY_FILE)
+    by_day = {}
+    for row in bars:
+        by_day.setdefault(row["day"], []).append(row)
+    iv_bars = _read_rows(Path(__file__).resolve().parent / "data" / "iv_minutes.json")
+    iv_by = {}
+    for row in iv_bars:
+        iv_by.setdefault(row["day"], []).append(row)
+    base = {
+        "sessionDate": "",
+        "liveIv": r3(live_iv) if live_iv else None,
+        "refIv": r3(live_iv) if live_iv else None,
+        "avgImplied": None,
+        "avgReady": False,
+        "impliedSessions": len(iv_by),
+        "rvNow": None,
+        "spike": False,
+        "flex": 0.0,
+        "lift": 0.0,
+        "rv": [],
+        "implied": [],
+        "impliedAvg": [],
+        "spikes": [],
+        "note": "No SPY minute bars are stored yet, so realized vol is not plotted.",
+    }
+    if not by_day:
+        return base
+    latest = sorted(by_day)[-1]
+    rv = _rv_series(by_day[latest])
+    implied = []
+    if latest in iv_by:
+        implied = [{"min": row["min"], "atmIv": row["atmIv"]} for row in sorted(iv_by[latest], key=lambda row: row["min"])]
+    prior = [day for day in sorted(iv_by) if day < latest and len(iv_by[day]) >= 30]
+    ref_days = prior[-3:]
+    avg_ready = len(ref_days) >= 3
+    implied_avg = []
+    avg_level = None
+    if avg_ready:
+        levels = []
+        for day in ref_days:
+            vals = [row["atmIv"] for row in iv_by[day]]
+            levels.append(sum(vals) / len(vals))
+        avg_level = sum(levels) / len(levels)
+        for minute in range(391):
+            found = []
+            for day in ref_days:
+                hit = next((row["atmIv"] for row in iv_by[day] if row["min"] == minute), None)
+                if hit is not None:
+                    found.append(hit)
+            if len(found) == 3:
+                implied_avg.append({"min": minute, "atmIv": r3(sum(found) / 3)})
+    ref_iv = avg_level if avg_ready and avg_level else live_iv
+    spikes = []
+    for point in rv:
+        ref = ref_iv
+        if implied_avg:
+            hit = next((row["atmIv"] for row in implied_avg if row["min"] == point["min"]), None)
+            if hit is not None:
+                ref = hit
+        if ref and point["rv"] > ref * 1.5:
+            spikes.append(point["min"])
+    rv_now = rv[-1]["rv"] if rv else None
+    today_iv = implied[-1]["atmIv"] if implied else live_iv
+    lift = (today_iv / avg_level - 1) if avg_ready and avg_level else 0.0
+    flex = clamp(lift / 0.25, 0, 1) if lift > 0.02 else 0.0
+    spike = bool(rv_now and ref_iv and rv_now > ref_iv * 1.5)
+    if avg_ready:
+        note = f"Realized is the 5-minute range of the SPY tape, on the same scale as the chain IV. Dashed is the average implied vol of {', '.join(ref_days)}, only at minutes all three were stored. A spike is realized more than 1.5× that average."
+    else:
+        note = "Realized is the 5-minute range of stored SPY minute bars. The flat line is the chain's ATM IV at the last read. The day's implied path and the 3-session average are drawn only from minutes this desk has stored. A spike is realized more than 1.5× that implied reference."
+    return {
+        "sessionDate": latest,
+        "liveIv": r3(live_iv) if live_iv else None,
+        "refIv": r3(ref_iv) if ref_iv else None,
+        "avgImplied": r3(avg_level) if avg_level else None,
+        "avgReady": avg_ready,
+        "impliedSessions": len(iv_by),
+        "rvNow": r3(rv_now) if rv_now else None,
+        "spike": spike,
+        "flex": r3(flex),
+        "lift": r3(lift),
+        "rv": rv,
+        "implied": implied,
+        "impliedAvg": implied_avg,
+        "spikes": spikes,
+        "note": note,
+    }
+
+
 def analyze(tape, weights=None, prior=None):
     weights = {**DEFAULT_WEIGHTS, **(weights or {})}
     spot = tape["spot"]
@@ -592,7 +741,15 @@ def analyze(tape, weights=None, prior=None):
     put_vol = sum(c["volume"] for c in puts)
     ret5, ret15, ret30 = ret(closes, 5), ret(closes, 15), ret(closes, 30)
     price_dir = clamp(ret5 * 80 + ret15 * 120 + ret30 * 60, -3, 3)
+    vol = vol_state(atm_iv)
+    ref_iv = vol["refIv"] or atm_iv
+    rv_now = vol["rvNow"] or 0
+    spike_now = bool(vol["spike"])
+    flex = vol["flex"] or 0
     forecast = atm_iv * 0.4 + realized * 0.6 if realized > atm_iv else atm_iv
+    if spike_now and rv_now > ref_iv:
+        forecast = max(forecast, ref_iv * 0.45 + rv_now * 0.55)
+    hurdle = weights["minExpectedReturn"] * (1 - 0.25 * flex)
     expected_move15 = forecast * math.sqrt(15 / YEAR_MIN)
     flow = read_flow(chain, spot, tape["asOf"], expected_move15, prior)
     ofi = order_flow(closes, volumes, chain)
@@ -621,9 +778,16 @@ def analyze(tape, weights=None, prior=None):
         "expiryLabel": exp_day,
         "asOf": tape["asOf"],
         "sviError": rmse,
+        "rv5": rv_now,
+        "ivAvg3": vol["avgImplied"],
+        "ivLift": vol["lift"],
+        "ivFlex": flex,
+        "rvSpike": spike_now,
     }
 
     hold_cap = max(8, min(to_close or 30, 60)) if same_day else 60
+    if flex > 0:
+        hold_cap = min((to_close or 90) if same_day else 90, hold_cap + round(15 * flex))
     rich = max(forecast - atm_iv, 0)
     cheapness = clamp(rich / max(atm_iv, 0.08), 0, 1)
     spike_mult = 1.12 + 0.18 * cheapness
@@ -631,7 +795,11 @@ def analyze(tape, weights=None, prior=None):
 
     def band_for(mins):
         forecast_move = forecast * math.sqrt(max(mins, 1) / YEAR_MIN)
-        return min(forecast_move, max(range30, 0.0006))
+        range_cap = max(range30, 0.0006)
+        if flex > 0:
+            opened = range_cap + (forecast_move - range_cap) * flex
+            return min(forecast_move, max(opened, range_cap))
+        return min(forecast_move, range_cap)
 
     def quote(c):
         bid = c["bid"] if c["bid"] > 0 else c["mid"]
@@ -689,6 +857,10 @@ def analyze(tape, weights=None, prior=None):
         )
         if flow["ready"] and flow_align > 0.2:
             thesis += " · " + ("option demand is ahead of the spot on this side" if flow["leading"] else "option demand leans this side")
+        if flex > 0:
+            thesis += " · live IV is above its 3-session average, so the target is allowed farther toward the forecast move"
+        elif spike_now:
+            thesis += " · the last 5 minutes realized more than 1.5× the implied reference, so the path uses that spike"
         idea = {
             "id": f"{c['right']}-{c['strike']}",
             "kind": "single",
@@ -719,7 +891,7 @@ def analyze(tape, weights=None, prior=None):
                 "moneyness": r3(abs(c["strike"] - spot) / spot),
             },
         }
-        (singles if picked["ev"] >= weights["minExpectedReturn"] else bench).append(idea)
+        (singles if picked["ev"] >= hurdle else bench).append(idea)
 
     combos = []
     cands_c = sorted([c for c in calls if 0.1 <= c["mid"] <= 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
@@ -780,6 +952,8 @@ def analyze(tape, weights=None, prior=None):
                             f"Long-only {structure}, net delta {net_delta:.2f}. "
                             f"Path {forecast * 100:.0f}% against marks {call['iv'] * 100:.0f}% / {put['iv'] * 100:.0f}%. "
                             f"Needs {need * 100:.2f}% inside {band * 100:.2f}%. Decay in the reprice ~${theta_drag:.2f}."
+                            + (" Live IV is above its 3-session average, so the band is opened." if flex > 0 else "")
+                            + (" The last 5 minutes are a realized spike versus the implied reference." if spike_now and flex <= 0 else "")
                         ),
                         "snap": {
                             "residual": r3(residual),
@@ -795,7 +969,7 @@ def analyze(tape, weights=None, prior=None):
                             "netDelta": r3(net_delta),
                         },
                     }
-                    (combos if ev >= weights["minExpectedReturn"] else bench).append(idea)
+                    (combos if ev >= hurdle else bench).append(idea)
     combos.sort(key=lambda i: i["score"], reverse=True)
 
     seen, ideas = set(), []
@@ -839,7 +1013,8 @@ def analyze(tape, weights=None, prior=None):
         "ideas": ideas,
         "combos": kept,
         "watch": watch,
-        "hurdle": weights["minExpectedReturn"],
+        "hurdle": hurdle,
+        "volTape": vol,
         "closes": closes[-120:],
         "volumes": volumes[-120:],
         "ofi": ofi,
@@ -998,6 +1173,10 @@ def load_tape():
                     closes.append(float(c))
                     volumes.append(float(v or 0))
             spot = result["meta"].get("regularMarketPrice") or closes[-1]
+            try:
+                record_spy_minutes(result.get("timestamp") or [], quote.get("close") or [])
+            except Exception:
+                pass
             chain = opt["optionChain"]["result"][0]
             front = chain["options"][0]
             contracts = []
@@ -1484,6 +1663,34 @@ function rail(){
     <div class="spotline" style="left:${x(f.spot)}%"></div>${dots}</div></div>`;
 }
 
+function logicList(){
+  const f = scan.features || {}, v = scan.volTape || {};
+  const live = typeof v.liveIv === "number" ? pct(v.liveIv,1) : "—";
+  const rv = typeof v.rvNow === "number" ? pct(v.rvNow,1) : "—";
+  const avg = v.avgReady && typeof v.avgImplied === "number" ? pct(v.avgImplied,1) : "not stored yet";
+  return `${volChart(v)}<article class="card" style="margin-top:14px"><h2>What the scanner uses</h2>
+    <p class="note">Chain ATM ${live} · 5m realized ${rv} · 3-session implied average ${avg} · hurdle ${pct(scan.hurdle,1)} · forecast ${pct(f.forecastVol,1)}${v.spike?" · realized spike is in the path":""}${v.flex>0?" · higher IV has opened the band":""}</p>
+    <ul class="muted" style="font-size:14px;padding-left:18px;display:grid;gap:8px">
+      <li>SPY front expiry only. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
+      <li>A single needs a mid from 0.06 to 4 and a delta from 0.03 to 0.62. A combo needs each leg from 0.10 to 2.40, delta 0.12 to 0.45, one or two contracts a side, and net delta inside 0.12.</li>
+      <li>You pay the ask. The exit is haircut by half the spread. A spread wider than 40% of the mid is dropped.</li>
+      <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
+      <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
+      <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
+      <li>If the live ATM IV is above the average of three stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average does not exist until three sessions of the chain's own IV have been stored. It is not filled in.</li>
+      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is a trade only when expected return clears the hurdle. Otherwise it stays on the watch list and is not journaled.</li>
+      <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
+      <li>Order flow is up-volume versus down-volume on the 1-minute bars, and whether the last option trade sits on the bid or the ask. It is not an exchange aggressor print. It nudges direction. It is not a trade by itself.</li>
+      <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
+      <li>Realized vol on the chart is the 5-minute high-low range of stored SPY minute bars, scaled the same way as the 30-minute forecast. Red segments are where that realized vol is more than 1.5× the implied reference.</li>
+      <li>Implied vol on the chart is the chain's own ATM call and put IV, stored once a minute while the session is open. The 3-session average is those stored minutes only.</li>
+      <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
+      <li>A recommendation is written once, during the cash session. Closing it stores the exit debit you type. Later learning can nudge the weights. It does not rewrite a locked result.</li>
+    </ul>
+    <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
+  </article>`;
+}
+
 function trades(){
   const f = scan.features, live = scan.ideas.length + scan.combos.length, best = scan.watch[0];
   const hours = f.minutesToExpiry/60;
@@ -1501,16 +1708,7 @@ function trades(){
     ${scan.combos.map(i => card(i,false)).join("")}
     ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">Target fits the band. Expectancy does not clear ${pct(scan.hurdle,0)} after the spread, so these are not trades and they are not journaled.</p>` : ""}
     ${scan.watch.map(i => card(i,true)).join("")}
-  </div><aside class="card"><h2>Why these numbers</h2>
-    <ul class="muted" style="font-size:14px;padding-left:18px">
-      <li>The path uses forecast vol: ATM IV, blended toward the range-annualized tape when the last 30 minutes were wider than implied.</li>
-      <li>You pay the ask. The exit is haircut by half the spread. Decay is the shorter time left in that reprice.</li>
-      <li>Take-profit is cut until the move it needs sits inside the smaller of the forecast move and the recent range.</li>
-      <li>Direction also uses premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts. The name still has to clear the hurdle.</li>
-      <li>Combos are long calls and long puts only, one or two each, net delta inside 0.12. No credit, no spreads.</li>
-    </ul>
-    <p class="note">Surface RMSE ${f.sviError.toFixed(4)} · skew ${pct(f.ivSkew,1)} · call/put volume ${f.pcVolume.toFixed(2)} · forecast ${pct(f.forecastVol,1)}</p>
-  </aside></div>`;
+  </div></div>${logicList()}`;
 }
 
 function tapeChart(closes, volumes){
@@ -1567,44 +1765,51 @@ function tapeChart(closes, volumes){
     <p class="note">High ${max.toFixed(2)} · Low ${min.toFixed(2)} · Last ${last.toFixed(2)}${peak>0?` · POC ${pocPx.toFixed(2)}`:""}</p>`;
 }
 
-function decayChart(d){
-  const empty = !d || !Array.isArray(d.points) || d.points.length === 0;
-  if (empty) {
-    return `<div class="card" style="margin-top:14px"><h2>IV through the session</h2><p class="muted">${(d && d.note) || "No implied vol has been recorded yet. While the cash session is open, each minute stores the chain's own ATM call IV and put IV. The line is those stored marks only."}</p></div>`;
+function volChart(d){
+  if (!d || !Array.isArray(d.rv) || d.rv.length < 2) {
+    return `<div class="card" style="margin-top:14px"><h2>Realized against implied</h2><p class="muted">${(d && d.note) || "No minute bars stored yet."}</p></div>`;
   }
-  const ys = d.points.flatMap(p => [p.atmIv, p.callIv, p.putIv]).concat((d.reference||[]).map(p => p.atmIv)).filter(v => typeof v === "number");
+  const ys = d.rv.map(p => p.rv).concat((d.implied||[]).map(p => p.atmIv)).concat((d.impliedAvg||[]).map(p => p.atmIv));
+  if (typeof d.liveIv === "number") ys.push(d.liveIv);
   const min = Math.min(...ys), max = Math.max(...ys);
-  const pad = Math.max((max-min)*0.18, 0.004);
-  const lo = min-pad, hi = max+pad, span = hi-lo || 1;
-  const W = 340, H = 176, L = 42, R = 8, T = 12, B = 20;
-  const X = m => L + (m/390)*(W-L-R);
+  const pad = Math.max((max-min)*0.12, 0.01);
+  const lo = Math.max(0, min-pad), hi = max+pad, span = hi-lo || 1;
+  const W = 340, H = 180, L = 42, R = 8, T = 12, B = 20;
+  const X = m => L + (Math.max(0, Math.min(390, m))/390)*(W-L-R);
   const Y = v => T + (1-(v-lo)/span)*(H-T-B);
-  const path = (rows, key) => {
+  const line = (rows, key, gap) => {
     let out = "", pen = false, prev = null;
     rows.forEach(p => {
       const v = p[key];
-      if (typeof v !== "number" || (prev!=null && p.min - prev > 2)) pen = false;
+      if (typeof v !== "number" || (prev!=null && p.min-prev > gap)) pen = false;
       if (typeof v !== "number") { prev = p.min; return; }
       out += (pen?"L":"M") + X(p.min).toFixed(1) + " " + Y(v).toFixed(1);
       pen = true; prev = p.min;
     });
     return out;
   };
+  const hot = new Set(d.spikes || []);
+  const hotPath = line(d.rv.filter(p => hot.has(p.min)), "rv", 1);
   const ticks = [max, (max+min)/2, min];
-  let grid = ticks.map(v => `<line x1="${L}" x2="${W-R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="var(--line)"/><text x="${L-4}" y="${(Y(v)+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(1)}</text>`).join("");
+  let grid = ticks.map(v => `<line x1="${L}" x2="${W-R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="var(--line)"/><text x="${L-4}" y="${(Y(v)+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(0)}</text>`).join("");
   [["9:30",0],["12:00",150],["4:00",390]].forEach(([label, m], n) => {
     grid += `<text x="${X(m).toFixed(1)}" y="${H-4}" text-anchor="${n===2?"end":n===0?"start":"middle"}" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${label}</text>`;
   });
-  const open = (d.openIv*100).toFixed(1), last = (d.lastIv*100).toFixed(1);
-  return `<div class="card" style="margin-top:14px"><h2>IV through the session${d.strike?` · ${d.strike}`:""}</h2>
-    <p class="note">${d.sessionDate} · ${d.points.length} stored minutes · ATM ${open}% → ${last}%</p>
-    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}
-      <path d="${path(d.reference||[], "atmIv")}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
-      <path d="${path(d.points, "callIv")}" fill="none" stroke="var(--call)" stroke-width="1.2"/>
-      <path d="${path(d.points, "putIv")}" fill="none" stroke="var(--put)" stroke-width="1.2"/>
-      <path d="${path(d.points, "atmIv")}" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+  const flat = !(d.implied && d.implied.length) && typeof d.liveIv === "number"
+    ? `<line x1="${L}" x2="${W-R}" y1="${Y(d.liveIv).toFixed(1)}" y2="${Y(d.liveIv).toFixed(1)}" stroke="var(--fg)" stroke-dasharray="2 3"/>`
+    : "";
+  const rvNow = typeof d.rvNow === "number" ? (d.rvNow*100).toFixed(1)+"%" : "—";
+  const live = typeof d.liveIv === "number" ? (d.liveIv*100).toFixed(1)+"%" : "—";
+  const avg = d.avgReady && typeof d.avgImplied === "number" ? (d.avgImplied*100).toFixed(1)+"%" : "not stored";
+  return `<div class="card" style="margin-top:14px"><h2>Realized against implied</h2>
+    <p class="note">${d.sessionDate || ""} · 5m realized ${rvNow} · chain ATM ${live} · 3-session implied avg ${avg}${d.spike?" · spike":""}${d.flex>0?" · IV flex on":""}</p>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}${flat}
+      <path d="${line(d.impliedAvg||[], "atmIv", 8)}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
+      <path d="${line(d.implied||[], "atmIv", 8)}" fill="none" stroke="var(--call)" stroke-width="1.5"/>
+      <path d="${line(d.rv, "rv", 8)}" fill="none" stroke="var(--accent)" stroke-width="1.5" opacity="0.85"/>
+      <path d="${hotPath}" fill="none" stroke="var(--put)" stroke-width="2.2"/>
     </svg>
-    <p class="note">${d.note}</p></div>`;
+    <p class="note">${d.note} Gold is realized. Red segments are the spikes. ${d.avgReady ? "Dashed is the 3-session implied average. Green is today's stored implied." : "The dashed flat line is the last chain ATM IV, not a path through the day."}</p></div>`;
 }
 
 function svgLine(series, color){
@@ -1645,7 +1850,7 @@ function chain(){
   return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
-  </div>${ofiCard()}${decayChart(scan.ivTape)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
+  </div>${ofiCard()}${volChart(scan.volTape)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
 function journal(){
