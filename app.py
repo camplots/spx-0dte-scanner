@@ -356,7 +356,13 @@ def analyze(tape, weights=None, prior=None):
     exp_day = exp.astimezone(ET).strftime("%Y-%m-%d")
     same_day = exp_day == ymd
 
-    closes = [c for c in tape["closes"] if isinstance(c, (int, float)) and c > 0]
+    raw_v = tape.get("volumes") or []
+    paired = []
+    for i, c in enumerate(tape["closes"]):
+        if isinstance(c, (int, float)) and c > 0:
+            paired.append((float(c), float(raw_v[i]) if i < len(raw_v) else 0.0))
+    closes = [c for c, _ in paired]
+    volumes = [v for _, v in paired]
     last = closes[-1] if closes else spot
     window = closes[-30:]
     range30 = (max(window) - min(window)) / last if len(window) > 2 else 0.004
@@ -642,6 +648,7 @@ def analyze(tape, weights=None, prior=None):
         "watch": watch,
         "hurdle": weights["minExpectedReturn"],
         "closes": closes[-120:],
+        "volumes": volumes[-120:],
         "flow": flow,
         "quotes": [{k: c[k] for k in ("right", "strike", "mid", "iv", "volume", "delta", "gamma", "thetaPerMin")} for c in chain],
     }
@@ -790,7 +797,12 @@ def load_tape():
             chart = json.loads(_get(opener, host + "/v8/finance/chart/SPY?interval=1m&range=1d&includePrePost=false"))
             opt = json.loads(_get(opener, host + "/v7/finance/options/SPY?crumb=" + urllib.parse.quote(crumb)))
             result = chart["chart"]["result"][0]
-            closes = [c for c in result["indicators"]["quote"][0]["close"] if isinstance(c, (int, float)) and c > 0]
+            quote = result["indicators"]["quote"][0]
+            closes, volumes = [], []
+            for c, v in zip(quote.get("close") or [], quote.get("volume") or []):
+                if isinstance(c, (int, float)) and c > 0:
+                    closes.append(float(c))
+                    volumes.append(float(v or 0))
             spot = result["meta"].get("regularMarketPrice") or closes[-1]
             chain = opt["optionChain"]["result"][0]
             front = chain["options"][0]
@@ -817,6 +829,7 @@ def load_tape():
             return {
                 "spot": float(spot),
                 "closes": closes,
+                "volumes": volumes,
                 "expiration": int(front.get("expirationDate") or chain["expirationDates"][0]),
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
@@ -1155,28 +1168,58 @@ function trades(){
   </aside></div>`;
 }
 
-function tapeChart(closes){
-  const ys = closes.filter(c => typeof c === "number" && c > 0);
+function tapeChart(closes, volumes){
+  const ys = [], vs = [];
+  (closes || []).forEach((c, i) => {
+    if (typeof c === "number" && c > 0) {
+      ys.push(c);
+      vs.push(Number((volumes || [])[i]) || 0);
+    }
+  });
   if (ys.length < 2) return "";
   const min = Math.min(...ys), max = Math.max(...ys), last = ys[ys.length-1];
   const pad = Math.max((max-min)*0.12, 0.15);
   const lo = min - pad, hi = max + pad, span = hi - lo || 1;
-  const W = 340, H = 168, L = 52, R = 8, T = 14, B = 10;
-  const X = i => L + (i/(ys.length-1))*(W-L-R);
+  const W = 360, H = 176, L = 52, R = 6, P = 88, T = 14, B = 10;
+  const X = i => L + (i/(ys.length-1))*(W-L-R-P);
   const Y = p => T + (1-(p-lo)/span)*(H-T-B);
   const d = ys.map((p,i) => (i?"L":"M")+X(i).toFixed(1)+" "+Y(p).toFixed(1)).join(" ");
   const step = span > 6 ? 1 : span > 2 ? 0.5 : 0.25;
   let lines = "";
-  for (let p = Math.ceil(lo/step)*step; p < hi; p += step) {
+  for (let p = Math.ceil(lo/step)*step; p < hi && lines.length < 4000; p += step) {
     const y = Y(p);
-    lines += `<line x1="${L}" x2="${W-R}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`;
+    lines += `<line x1="${L}" x2="${W-R-P}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`;
     lines += `<text x="${L-6}" y="${(y+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${p.toFixed(2)}</text>`;
   }
+  const bins = 12;
+  const buckets = Array(bins).fill(0);
+  const width = max - min || 1;
+  ys.forEach((p, i) => {
+    const k = Math.max(0, Math.min(bins-1, Math.round(((p-min)/width)*(bins-1))));
+    buckets[k] += vs[i];
+  });
+  const peak = Math.max(...buckets, 0);
+  let poc = 0;
+  buckets.forEach((b, i) => { if (b > buckets[poc]) poc = i; });
+  const binPrice = i => min + ((i + 0.5) / bins) * width;
+  let bars = "";
+  if (peak > 0) {
+    const h = Math.max(4, (H-T-B)/bins - 2);
+    buckets.forEach((b, i) => {
+      if (!b) return;
+      const y = Y(binPrice(i));
+      const w = Math.max(2, (b/peak)*(P-8));
+      bars += `<rect x="${(W-R-w).toFixed(1)}" y="${(y-h/2).toFixed(1)}" width="${w.toFixed(1)}" height="${h.toFixed(1)}" rx="1" fill="${i===poc?"var(--accent)":"var(--muted)"}" opacity="${i===poc?0.95:0.35}"/>`;
+    });
+    const py = Y(binPrice(poc));
+    lines += `<line x1="${L}" x2="${W-R-P}" y1="${py.toFixed(1)}" y2="${py.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="2 3" stroke-width="1"/>`;
+  }
   const ly = Y(last);
-  lines += `<line x1="${L}" x2="${W-R}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="3 3" stroke-width="1"/>`;
-  lines += `<text x="${W-R}" y="${(ly-4).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="10" font-family="IBM Plex Mono,monospace">${last.toFixed(2)}</text>`;
-  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${lines}<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.6"/></svg>
-    <p class="note">High ${max.toFixed(2)} · Low ${min.toFixed(2)} · Last ${last.toFixed(2)}</p>`;
+  lines += `<line x1="${L}" x2="${W-R-P}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="var(--fg)" stroke-dasharray="3 3" stroke-width="1"/>`;
+  lines += `<text x="${W-R-P-2}" y="${(ly-3).toFixed(1)}" text-anchor="end" fill="var(--fg)" font-size="10" font-family="IBM Plex Mono,monospace">${last.toFixed(2)}</text>`;
+  const pocPx = peak > 0 ? binPrice(poc) : 0;
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${lines}<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.6"/>${bars}</svg>
+    <p class="note">High ${max.toFixed(2)} · Low ${min.toFixed(2)} · Last ${last.toFixed(2)}${peak>0?` · POC ${pocPx.toFixed(2)}`:""}</p>`;
 }
 
 function svgLine(series, color){
@@ -1199,7 +1242,7 @@ function chain(){
   });
   const smile = [...by.values()].sort((a,b)=>a.strike-b.strike);
   const smileSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(smile.map(p=>({y:p.call})),"var(--call)")}${svgLine(smile.map(p=>({y:p.put})),"var(--put)")}${svgLine(smile.map(p=>({y:p.fit})),"var(--accent)")}</svg>`;
-  const tapeSvg = tapeChart(scan.closes);
+  const tapeSvg = tapeChart(scan.closes, scan.volumes);
   const book = new Map();
   scan.chain.forEach(r => {
     const cur = book.get(r.strike) || {strike: r.strike};
