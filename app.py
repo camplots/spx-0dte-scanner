@@ -6,8 +6,10 @@ from __future__ import annotations
 import json
 import math
 import random
+import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
@@ -32,6 +34,12 @@ DEFAULT_WEIGHTS = {
 
 _CACHE: dict = {"at": 0.0, "payload": None}
 _PRIOR = {"spot": None, "asOf": None, "quotes": [], "history": []}
+_CRUMB = {"v": "", "at": 0.0}
+_COOL = {"until": 0.0}
+_LOCK = threading.Lock()
+_DISK = "/tmp/spy-desk-last.json"
+_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
+_UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
 
 def clamp(n, lo, hi):
@@ -638,9 +646,69 @@ def _opener():
 
 
 def _get(opener, url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"})
-    with opener.open(req, timeout=20) as res:
-        return res.read()
+    req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json,text/plain,*/*"})
+    try:
+        with opener.open(req, timeout=12) as res:
+            return res.read()
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            raise RuntimeError("429") from exc
+        raise
+
+
+def _crumb(opener):
+    if _CRUMB["v"] and time.time() - _CRUMB["at"] < 20 * 60:
+        return _CRUMB["v"]
+    last = None
+    for host in _HOSTS:
+        try:
+            raw = _get(opener, host + "/v1/test/getcrumb").decode().strip()
+        except Exception as exc:  # noqa: BLE001 — try the other host
+            last = exc
+            continue
+        if raw and not raw.startswith("<") and not raw.startswith("{"):
+            _CRUMB["v"] = raw
+            _CRUMB["at"] = time.time()
+            return raw
+    if _CRUMB["v"]:
+        return _CRUMB["v"]
+    raise RuntimeError("Yahoo refused a session crumb") from last
+
+
+def _remember(payload):
+    _CACHE["at"] = time.time()
+    _CACHE["payload"] = payload
+    try:
+        with open(_DISK, "w", encoding="utf-8") as handle:
+            json.dump({"at": _CACHE["at"], "payload": payload}, handle)
+    except OSError:
+        pass
+
+
+def _saved():
+    if _CACHE["payload"]:
+        return _CACHE["payload"]
+    try:
+        with open(_DISK, encoding="utf-8") as handle:
+            blob = json.load(handle)
+    except (OSError, json.JSONDecodeError):
+        return None
+    payload = blob.get("payload")
+    if not payload:
+        return None
+    _CACHE["payload"] = payload
+    _CACHE["at"] = float(blob.get("at") or 0)
+    return payload
+
+
+def _stale(reason):
+    saved = _saved()
+    if not saved:
+        return None
+    stale = dict(saved)
+    when = datetime.fromtimestamp(_CACHE["at"], timezone.utc).astimezone(ET).strftime("%H:%M ET")
+    stale["notice"] = f"Yahoo is rate-limiting this server. Showing the chain from {when}. {reason}"
+    return stale
 
 
 def load_tape():
@@ -649,63 +717,86 @@ def load_tape():
         _get(opener, "https://fc.yahoo.com")
     except Exception:
         pass
-    crumb = _get(opener, "https://query1.finance.yahoo.com/v1/test/getcrumb").decode().strip()
-    if not crumb or crumb.startswith("<") or crumb.startswith("{"):
-        raise RuntimeError("Yahoo refused a session crumb")
-    chart = json.loads(_get(opener, "https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1m&range=1d&includePrePost=false"))
-    result = chart["chart"]["result"][0]
-    closes = [c for c in result["indicators"]["quote"][0]["close"] if isinstance(c, (int, float)) and c > 0]
-    spot = result["meta"].get("regularMarketPrice") or closes[-1]
-    opt = json.loads(_get(opener, "https://query1.finance.yahoo.com/v7/finance/options/SPY?crumb=" + urllib.parse.quote(crumb)))
-    chain = opt["optionChain"]["result"][0]
-    front = chain["options"][0]
-    contracts = []
-    for side in ("calls", "puts"):
-        for row in front.get(side) or []:
-            bid = float(row.get("bid") or 0)
-            ask = float(row.get("ask") or 0)
-            last = float(row.get("lastPrice") or 0)
-            mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
-            if mid <= 0:
-                continue
-            contracts.append({
-                "strike": float(row["strike"]),
-                "right": "call" if side == "calls" else "put",
-                "bid": bid or mid,
-                "ask": ask or mid,
-                "iv": float(row.get("impliedVolatility") or 0),
-                "volume": float(row.get("volume") or 0),
-                "openInterest": float(row.get("openInterest") or 0),
-            })
-    return {
-        "spot": float(spot),
-        "closes": closes,
-        "expiration": int(front.get("expirationDate") or chain["expirationDates"][0]),
-        "contracts": contracts,
-        "asOf": datetime.now(timezone.utc).isoformat(),
-    }
-
-
-import urllib.parse  # noqa: E402  — used by load_tape
+    crumb = _crumb(opener)
+    last = None
+    for host in _HOSTS:
+        try:
+            chart = json.loads(_get(opener, host + "/v8/finance/chart/SPY?interval=1m&range=1d&includePrePost=false"))
+            opt = json.loads(_get(opener, host + "/v7/finance/options/SPY?crumb=" + urllib.parse.quote(crumb)))
+            result = chart["chart"]["result"][0]
+            closes = [c for c in result["indicators"]["quote"][0]["close"] if isinstance(c, (int, float)) and c > 0]
+            spot = result["meta"].get("regularMarketPrice") or closes[-1]
+            chain = opt["optionChain"]["result"][0]
+            front = chain["options"][0]
+            contracts = []
+            for side in ("calls", "puts"):
+                for row in front.get(side) or []:
+                    bid = float(row.get("bid") or 0)
+                    ask = float(row.get("ask") or 0)
+                    last_px = float(row.get("lastPrice") or 0)
+                    mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last_px
+                    if mid <= 0:
+                        continue
+                    contracts.append({
+                        "strike": float(row["strike"]),
+                        "right": "call" if side == "calls" else "put",
+                        "bid": bid or mid,
+                        "ask": ask or mid,
+                        "iv": float(row.get("impliedVolatility") or 0),
+                        "volume": float(row.get("volume") or 0),
+                        "openInterest": float(row.get("openInterest") or 0),
+                    })
+            if not contracts:
+                raise RuntimeError("Empty options chain")
+            return {
+                "spot": float(spot),
+                "closes": closes,
+                "expiration": int(front.get("expirationDate") or chain["expirationDates"][0]),
+                "contracts": contracts,
+                "asOf": datetime.now(timezone.utc).isoformat(),
+            }
+        except Exception as exc:  # noqa: BLE001 — fall through to the other Yahoo host
+            last = exc
+            time.sleep(1.2)
+    if isinstance(last, RuntimeError) and str(last) == "429":
+        raise last
+    raise RuntimeError("429" if last and "429" in str(last) else (str(last) if last else "Yahoo chain failed"))
 
 
 def scan_payload():
-    now = time.time()
-    if _CACHE["payload"] and now - _CACHE["at"] < 15:
-        return _CACHE["payload"]
-    tape = load_tape()
-    prior = _PRIOR if _PRIOR.get("quotes") else None
-    payload = analyze(tape, prior=prior)
-    quotes = payload.pop("quotes")
-    _PRIOR["spot"] = tape["spot"]
-    _PRIOR["asOf"] = tape["asOf"]
-    _PRIOR["quotes"] = quotes
-    _PRIOR["history"] = payload["flow"]["history"]
-    payload["source"] = "yahoo-spy"
-    payload["contractCount"] = len(tape["contracts"])
-    _CACHE["at"] = now
-    _CACHE["payload"] = payload
-    return payload
+    with _LOCK:
+        now = time.time()
+        if now < _COOL["until"]:
+            stale = _stale("Next live read is on a cool-down.")
+            if stale:
+                return stale
+            raise RuntimeError("Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost.")
+        cached = _saved()
+        if cached and now - _CACHE["at"] < 55:
+            return cached
+        try:
+            tape = load_tape()
+        except Exception as exc:
+            _COOL["until"] = time.time() + 90
+            stale = _stale("Next live read in about a minute.")
+            if stale:
+                return stale
+            if "429" in str(exc):
+                raise RuntimeError("Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost.") from exc
+            raise
+        prior = _PRIOR if _PRIOR.get("quotes") else None
+        payload = analyze(tape, prior=prior)
+        quotes = payload.pop("quotes")
+        _PRIOR["spot"] = tape["spot"]
+        _PRIOR["asOf"] = tape["asOf"]
+        _PRIOR["quotes"] = quotes
+        _PRIOR["history"] = payload["flow"]["history"]
+        payload["source"] = "yahoo-spy"
+        payload["contractCount"] = len(tape["contracts"])
+        payload["notice"] = ""
+        _remember(payload)
+        _COOL["until"] = 0.0
+        return payload
 
 
 @app.get("/health")
@@ -718,7 +809,10 @@ def api_scan():
     try:
         return scan_payload()
     except Exception as exc:  # noqa: BLE001 — surface the fetch failure to the desk
-        return JSONResponse({"error": str(exc)}, status_code=502)
+        msg = str(exc)
+        if "429" in msg or "rate-limit" in msg.lower():
+            msg = "Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost."
+        return JSONResponse({"error": msg}, status_code=503)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -856,7 +950,9 @@ async function run(){
   busy = true; paint();
   try {
     const res = await fetch("/api/scan");
-    const data = await res.json();
+    let data = {};
+    try { data = await res.json(); }
+    catch { data = { error: res.status === 429 ? "Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost." : "Scan failed (" + res.status + ")" }; }
     if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
     const ids = [...data.ideas, ...data.combos].map(i => i.id);
     const fresh = ids.filter(id => !seen.has(id));
@@ -889,7 +985,8 @@ function paint(){
   $("pressure").innerHTML = pressure();
   if (f) {
     const when = new Date(f.asOf).toLocaleTimeString();
-    $("note").textContent = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
+    const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
+    $("note").textContent = scan.notice ? scan.notice : base;
   }
   const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
   $("view").innerHTML = scan ? view() : `<p class="empty">No chain yet.</p>`;
