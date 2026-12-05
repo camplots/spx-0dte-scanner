@@ -225,12 +225,12 @@ def r3(n):
     return round(n * 1000) / 1000
 
 
-def _blank_flow(label, history):
+def _blank_flow(label, history, hold_prior=False):
     return {
         "ready": False, "minutes": 0, "dSpot": 0, "optImpulse": 0, "spotImpulse": 0, "lead": 0,
         "callPremium": 0, "putPremium": 0, "callPrints": 0, "putPrints": 0, "callRich": 0, "putRich": 0,
         "skewShift": 0, "persistence": 0, "building": False, "leading": False, "label": label,
-        "strikes": [], "history": history,
+        "strikes": [], "history": history, "holdPrior": hold_prior,
     }
 
 
@@ -241,14 +241,19 @@ def _wing_iv(rows, spot, right):
 
 def read_flow(chain, spot, as_of, expected_move15, prior):
     if not prior or not prior.get("quotes"):
-        return _blank_flow("First chain is the baseline. The next pass reads premium the spot move does not explain.", [])
+        return _blank_flow("Snapshot saved. The next scan compares it with this chain and reads premium the spot move does not explain.", [])
     try:
         minutes = (datetime.fromisoformat(as_of) - datetime.fromisoformat(prior["asOf"])).total_seconds() / 60
     except Exception:
         minutes = 0
-    if not math.isfinite(minutes) or minutes > 90 or minutes < 0.02:
-        label = "Last chain is too old to read a shift. This pass starts the tape again." if minutes > 90 else "Waiting on a real gap between chains."
-        return _blank_flow(label, [])
+    if not math.isfinite(minutes) or minutes > 90:
+        return _blank_flow("Last chain is too old to read a shift. This pass starts the tape again.", [])
+    if minutes < 0.25:
+        return _blank_flow(
+            "Snapshot kept. That scan was too soon to see a shift, so the earlier chain was not replaced. Wait about a minute.",
+            prior.get("history") or [],
+            True,
+        )
     prev = {f"{q['right']}:{q['strike']}": q for q in prior["quotes"]}
     d_s = spot - prior["spot"]
     num = den = call_prem = put_prem = call_prints = put_prints = 0.0
@@ -332,7 +337,7 @@ def read_flow(chain, spot, as_of, expected_move15, prior):
         "callRich": r3(call_rich_n / call_rich_d if call_rich_d else 0),
         "putRich": r3(put_rich_n / put_rich_d if put_rich_d else 0),
         "skewShift": r3(skew_shift), "persistence": r3(persistence), "building": building, "leading": leading,
-        "label": label, "strikes": top, "history": history,
+        "label": label, "strikes": top, "history": history, "holdPrior": False,
     }
 
 
@@ -787,10 +792,12 @@ def scan_payload():
         prior = _PRIOR if _PRIOR.get("quotes") else None
         payload = analyze(tape, prior=prior)
         quotes = payload.pop("quotes")
-        _PRIOR["spot"] = tape["spot"]
-        _PRIOR["asOf"] = tape["asOf"]
-        _PRIOR["quotes"] = quotes
-        _PRIOR["history"] = payload["flow"]["history"]
+        if not payload["flow"].get("holdPrior"):
+            _PRIOR["spot"] = tape["spot"]
+            _PRIOR["asOf"] = tape["asOf"]
+            _PRIOR["quotes"] = quotes
+            _PRIOR["history"] = payload["flow"]["history"]
+        payload["flow"].pop("holdPrior", None)
         payload["source"] = "yahoo-spy"
         payload["contractCount"] = len(tape["contracts"])
         payload["notice"] = ""
