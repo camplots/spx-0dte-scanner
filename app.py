@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import Dict, List, Optional, Callable, Tuple
 from scipy.optimize import minimize
 from fastapi import FastAPI, UploadFile, File, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, HTMLResponse
 import io
 
 app = FastAPI(title="SPX 0DTE Opportunity Scanner")
@@ -79,7 +79,6 @@ def compute_multi_horizon_features(bars: pd.DataFrame) -> Dict[str, float]:
         else:
             feats[f"ret_{h}m"] = 0.0
 
-    # Simple expected-move proxy from recent realized range
     if len(closes) >= 30:
         recent = closes.iloc[-30:]
         feats["realized_range_30m"] = (recent.max() - recent.min()) / last
@@ -152,7 +151,6 @@ def run_pipeline(chain, bars, spot, timestamp, minutes_to_close) -> dict:
     flags = []
     feats = compute_multi_horizon_features(bars)
 
-    # Composite direction score from multiple horizons
     dir_score = 0.0
     dir_score += feats.get("ret_5m", 0) * 40
     dir_score += feats.get("ret_15m", 0) * 70
@@ -190,9 +188,52 @@ def run_pipeline(chain, bars, spot, timestamp, minutes_to_close) -> dict:
     }
 
 
-@app.get("/")
+@app.get("/", response_class=HTMLResponse)
 def root():
-    return {"status": "ok", "message": "SPX 0DTE Opportunity Scanner (multi-horizon + strangles)", "endpoints": ["/health", "/scan"]}
+    return """
+    <!DOCTYPE html>
+    <html>
+    <head>
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>SPX 0DTE Scanner</title>
+        <style>
+            body { font-family: -apple-system, sans-serif; margin: 20px; background: #111; color: #eee; }
+            h1 { font-size: 1.4em; }
+            form { margin-top: 20px; }
+            input, button { width: 100%; margin: 10px 0; padding: 12px; font-size: 16px; border-radius: 8px; }
+            button { background: #0a7; color: white; border: none; }
+            #result { margin-top: 20px; white-space: pre-wrap; background: #222; padding: 15px; border-radius: 8px; font-size: 13px; }
+        </style>
+    </head>
+    <body>
+        <h1>SPX 0DTE Opportunity Scanner</h1>
+        <p>Upload chain + bars CSVs to see ranked opportunities.</p>
+        <form id="scanForm">
+            <label>Chain file (CSV)</label>
+            <input type="file" name="chain_file" accept=".csv" required>
+            <label>Bars file (CSV)</label>
+            <input type="file" name="bars_file" accept=".csv" required>
+            <button type="submit">Scan</button>
+        </form>
+        <div id="result"></div>
+        <script>
+            document.getElementById("scanForm").onsubmit = async (e) => {
+                e.preventDefault();
+                const form = e.target;
+                const data = new FormData(form);
+                document.getElementById("result").textContent = "Scanning...";
+                try {
+                    const res = await fetch("/scan", { method: "POST", body: data });
+                    const json = await res.json();
+                    document.getElementById("result").textContent = JSON.stringify(json, null, 2);
+                } catch (err) {
+                    document.getElementById("result").textContent = "Error: " + err;
+                }
+            };
+        </script>
+    </body>
+    </html>
+    """
 
 
 @app.get("/health")
