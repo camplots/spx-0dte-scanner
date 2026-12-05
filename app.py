@@ -945,6 +945,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .scroll { overflow:auto; border:1px solid var(--line); border-radius:14px; }
   input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
   svg { width:100%; height:200px; display:block; }
+  #view { scroll-margin-top: 72px; }
   h2 { font-size:14px; margin:8px 0; }
 </style>
 </head>
@@ -1048,21 +1049,25 @@ function paint(){
   $("scan").disabled = busy;
   $("sound").textContent = "Sound " + (soundOn ? "on" : "off");
   $("tabs").innerHTML = TABS.map(([id,label]) => `<button class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
-  $("stats").innerHTML = f ? [
+  const market = tab === "trades" || tab === "chain";
+  $("stats").innerHTML = market && f ? [
     ["Spot", f.spot.toFixed(2)], ["Expiry", f.sameDay ? "0DTE" : f.expiryLabel],
     ["Session", f.marketOpen ? "Open" : "Closed"], ["ATM IV", pct(f.atmIv,1)],
     ["Forecast", pct(f.forecastVol,1)], ["30m band", pct(f.expectedMove30)],
     ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)],
     ["Flow", scan.flow && scan.flow.ready ? scan.flow.optImpulse.toFixed(2) : "—"]
   ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("") : "";
-  $("pressure").innerHTML = pressure();
-  if (f) {
+  $("pressure").innerHTML = tab === "trades" ? pressure() : "";
+  if (market && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
     const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
     $("note").textContent = scan.notice ? scan.notice : base;
+  } else {
+    $("note").textContent = "";
   }
   const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
-  $("view").innerHTML = scan ? view() : `<p class="empty">No chain yet.</p>`;
+  const needsScan = tab === "trades" || tab === "chain";
+  $("view").innerHTML = (!needsScan || scan) && view ? view() : `<p class="empty">No chain yet.</p>`;
   bind();
 }
 
@@ -1250,7 +1255,11 @@ function report(){
 }
 
 function bind(){
-  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; paint(); });
+  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
+    tab = b.dataset.tab;
+    paint();
+    $("view").scrollIntoView({block: "start"});
+  });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = (e) => {
     e.preventDefault();
     const n = Number(form.querySelector("input").value);
