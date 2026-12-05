@@ -86,7 +86,126 @@ def greeks(s, k, t, sig, right):
     return delta, gamma if math.isfinite(gamma) else 0.0, theta_year / YEAR_MIN
 
 
-def gauss(rng: random.Random):
+def implied_vol(spot, strike, t, price, right):
+    intrinsic = max(0.0, spot - strike if right == "call" else strike - spot)
+    if price <= intrinsic + 0.03 or t < 1 / (365.25 * 24 * 4):
+        return None
+    lo, hi = 0.02, 2.5
+    if bs_price(spot, strike, t, hi, right) < price:
+        return None
+    if bs_price(spot, strike, t, lo, right) > price:
+        return None
+    for _ in range(36):
+        mid = (lo + hi) / 2
+        if bs_price(spot, strike, t, mid, right) > price:
+            hi = mid
+        else:
+            lo = mid
+    iv = (lo + hi) / 2
+    if iv < 0.03 or iv > 2.2:
+        return None
+    return iv
+
+
+def _median(xs):
+    ys = sorted(v for v in xs if isinstance(v, (int, float)))
+    if not ys:
+        return None
+    n = len(ys)
+    return ys[n // 2] if n % 2 else (ys[n // 2 - 1] + ys[n // 2]) / 2
+
+
+def iv_decay_from_bars(spot_bars, call_bars, put_bars, strike, expiration):
+    """ATM IV path of this chain's own call and put, versus the prior three sessions."""
+    by_day = {}
+    for minute, spot in spot_bars.items():
+        dt = datetime.fromtimestamp(int(minute) * 60, ET)
+        if dt.weekday() >= 5:
+            continue
+        clock = dt.hour * 60 + dt.minute
+        if clock < 9 * 60 + 30 or clock >= 16 * 60:
+            continue
+        offset = clock - (9 * 60 + 30)
+        t_years = (expiration - int(minute) * 60) / (365.25 * 24 * 3600)
+        ivs = []
+        for bars, right in ((call_bars, "call"), (put_bars, "put")):
+            price = bars.get(minute)
+            if price is None:
+                continue
+            iv = implied_vol(spot, strike, t_years, price, right)
+            if iv is not None:
+                ivs.append(iv)
+        if not ivs:
+            continue
+        day = dt.strftime("%Y-%m-%d")
+        by_day.setdefault(day, []).append((offset, sum(ivs) / len(ivs)))
+    days = sorted(by_day)
+    usable = []
+    for day in days:
+        pts = by_day[day]
+        if len(pts) < 40:
+            continue
+        buckets = [[] for _ in range(78)]
+        for offset, iv in pts:
+            b = min(77, offset // 5)
+            buckets[b].append(iv)
+        level = [_median(b) for b in buckets]
+        # carry a bucket only from a real print; do not fill long gaps
+        open_iv = next((v for v in level[:6] if v is not None), None)
+        if open_iv is None:
+            continue
+        change = [None if v is None else v - open_iv for v in level]
+        last_iv = next((v for v in reversed(level) if v is not None), open_iv)
+        usable.append({"day": day, "open": open_iv, "last": last_iv, "level": level, "change": change})
+    if not usable:
+        return None
+    latest = usable[-1]
+    refs = usable[-4:-1]
+    reference = []
+    for i in range(78):
+        xs = [row["change"][i] for row in refs if row["change"][i] is not None]
+        reference.append(sum(xs) / len(xs) if xs else None)
+    ref_end = [row["last"] - row["open"] for row in refs]
+    return {
+        "strike": strike,
+        "sessionDate": latest["day"],
+        "refDates": [row["day"] for row in refs],
+        "openIv": r3(latest["open"]),
+        "lastIv": r3(latest["last"]),
+        "change": r3(latest["last"] - latest["open"]),
+        "refChange": r3(sum(ref_end) / len(ref_end)) if ref_end else None,
+        "session": [None if v is None else r3(v) for v in latest["change"]],
+        "reference": [None if v is None else r3(v) for v in reference],
+    }
+
+
+def occ_symbol(expiration, right, strike):
+    day = datetime.fromtimestamp(expiration, timezone.utc).strftime("%y%m%d")
+    side = "C" if right == "call" else "P"
+    return f"SPY{day}{side}{int(round(strike * 1000)):08d}"
+
+
+def _minute_bars(opener, symbol):
+    raw = json.loads(_get(opener, "https://query1.finance.yahoo.com/v8/finance/chart/" + symbol + "?interval=1m&range=5d&includePrePost=false"))
+    result = raw["chart"]["result"][0]
+    stamps = result.get("timestamp") or []
+    closes = result["indicators"]["quote"][0]["close"]
+    bars = {}
+    for stamp, price in zip(stamps, closes):
+        if isinstance(price, (int, float)) and price > 0:
+            bars[int(stamp) // 60] = float(price)
+    return bars
+
+
+def chain_iv_decay(opener, spot, expiration):
+    strike = float(round(spot))
+    call = _minute_bars(opener, occ_symbol(expiration, "call", strike))
+    put = _minute_bars(opener, occ_symbol(expiration, "put", strike))
+    spy = _minute_bars(opener, "SPY")
+    return iv_decay_from_bars(spy, call, put, strike, expiration)
+
+
+def gauss(rng):
     u = v = 0.0
     while u == 0:
         u = rng.random()
@@ -724,6 +843,7 @@ def analyze(tape, weights=None, prior=None):
         "closes": closes[-120:],
         "volumes": volumes[-120:],
         "ofi": ofi,
+        "ivDecay": tape.get("ivDecay"),
         "flow": flow,
         "quotes": [{k: c[k] for k in ("right", "strike", "mid", "iv", "volume", "delta", "gamma", "thetaPerMin")} for c in chain],
     }
@@ -902,13 +1022,20 @@ def load_tape():
                     })
             if not contracts:
                 raise RuntimeError("Empty options chain")
+            expiry = int(front.get("expirationDate") or chain["expirationDates"][0])
+            decay = None
+            try:
+                decay = chain_iv_decay(opener, float(spot), expiry)
+            except Exception:
+                decay = None
             return {
                 "spot": float(spot),
                 "closes": closes,
                 "volumes": volumes,
-                "expiration": int(front.get("expirationDate") or chain["expirationDates"][0]),
+                "expiration": expiry,
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
+                "ivDecay": decay,
             }
         except RuntimeError as exc:
             if str(exc) == "429":
@@ -1317,6 +1444,47 @@ function tapeChart(closes, volumes){
     <p class="note">High ${max.toFixed(2)} · Low ${min.toFixed(2)} · Last ${last.toFixed(2)}${peak>0?` · POC ${pocPx.toFixed(2)}`:""}</p>`;
 }
 
+function decayChart(d){
+  if (!d || !Array.isArray(d.session)) return "";
+  const ys = [...d.session, ...(d.reference||[])].filter(v => typeof v === "number");
+  if (ys.length < 2) return "";
+  const min = Math.min(0, ...ys), max = Math.max(0, ...ys);
+  const pad = Math.max((max-min)*0.18, 0.004);
+  const lo = min-pad, hi = max+pad, span = hi-lo || 1;
+  const W = 340, H = 168, L = 40, R = 8, T = 14, B = 20;
+  const X = i => L + (i/77)*(W-L-R);
+  const Y = v => T + (1-(v-lo)/span)*(H-T-B);
+  const path = arr => {
+    let out = "", pen = false;
+    (arr||[]).forEach((v,i) => {
+      if (typeof v !== "number") { pen = false; return; }
+      out += (pen?"L":"M") + X(i).toFixed(1) + " " + Y(v).toFixed(1);
+      pen = true;
+    });
+    return out;
+  };
+  const ticks = [max, 0, min].filter((v,i,a) => a.indexOf(v)===i);
+  let grid = "";
+  ticks.forEach(v => {
+    const y = Y(v);
+    grid += `<line x1="${L}" x2="${W-R}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${v===0?"var(--muted)":"var(--line)"}" stroke-dasharray="${v===0?"2 3":""}"/>`;
+    grid += `<text x="${L-4}" y="${(y+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(1)}</text>`;
+  });
+  [0, 30, 77].forEach((i, n) => {
+    const label = ["9:30","12:00","4:00"][n];
+    grid += `<text x="${X(i).toFixed(1)}" y="${H-4}" text-anchor="${n===2?"end":n===0?"start":"middle"}" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${label}</text>`;
+  });
+  const chg = (d.change*100).toFixed(1);
+  const ref = d.refChange==null ? "n/a" : (d.refChange*100).toFixed(1);
+  return `<div class="card" style="margin-top:14px"><h2>IV decay · ${d.strike} strike</h2>
+    <p class="note">${d.sessionDate} ${(d.openIv*100).toFixed(1)}% → ${(d.lastIv*100).toFixed(1)}% (${chg} vol pts). Prior ${d.refDates.length} sessions averaged ${ref}.</p>
+    <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}
+      <path d="${path(d.reference)}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
+      <path d="${path(d.session)}" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+    </svg>
+    <p class="note">Solid is this chain's ATM call and put, backed out each 5 minutes, versus that session's open. Dashed is the average decay of ${d.refDates.join(", ")}. Zero is unchanged IV.</p></div>`;
+}
+
 function svgLine(series, color){
   const ys = series.filter(p => p.y!=null).map(p => p.y);
   if (ys.length < 2) return "";
@@ -1355,7 +1523,7 @@ function chain(){
   return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
-  </div>${ofiCard()}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
+  </div>${ofiCard()}${decayChart(scan.ivDecay)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
 function journal(){
