@@ -891,7 +891,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div>
       <p class="kicker">RAIL</p>
       <h1>SPY front-expiry desk</h1>
-      <p class="lede">Long premium only. Shown as a trade only when expectancy stays positive after the spread and the time left.</p>
+      <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
     </div>
     <div class="row">
       <button class="ghost" id="sound">Sound on</button>
