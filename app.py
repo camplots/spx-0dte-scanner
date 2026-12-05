@@ -946,7 +946,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
   svg { width:100%; height:200px; display:block; }
   #view { scroll-margin-top: 72px; }
-  h2 { font-size:14px; margin:8px 0; }
+  h2.page { font-size:22px; margin:0 0 12px; color:var(--fg); }
 </style>
 </head>
 <body>
@@ -964,7 +964,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </div>
 </header>
 <nav id="tabs"></nav>
-<div class="shelf">
+<div class="shelf" id="shelf">
   <p class="note" id="note">Waiting on the chain</p>
   <div class="stats" id="stats"></div>
   <div id="pressure"></div>
@@ -1048,17 +1048,18 @@ function paint(){
   $("scan").textContent = busy ? "Reading chain…" : "Scan now";
   $("scan").disabled = busy;
   $("sound").textContent = "Sound " + (soundOn ? "on" : "off");
-  $("tabs").innerHTML = TABS.map(([id,label]) => `<button class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
-  const market = tab === "trades" || tab === "chain";
-  $("stats").innerHTML = market && f ? [
+  $("tabs").innerHTML = TABS.map(([id,label]) => `<button type="button" class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
+  const board = tab === "trades";
+  $("shelf").style.display = board ? "" : "none";
+  $("stats").innerHTML = board && f ? [
     ["Spot", f.spot.toFixed(2)], ["Expiry", f.sameDay ? "0DTE" : f.expiryLabel],
     ["Session", f.marketOpen ? "Open" : "Closed"], ["ATM IV", pct(f.atmIv,1)],
     ["Forecast", pct(f.forecastVol,1)], ["30m band", pct(f.expectedMove30)],
     ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)],
     ["Flow", scan.flow && scan.flow.ready ? scan.flow.optImpulse.toFixed(2) : "—"]
   ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("") : "";
-  $("pressure").innerHTML = tab === "trades" ? pressure() : "";
-  if (market && f) {
+  $("pressure").innerHTML = board ? pressure() : "";
+  if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
     const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
     $("note").textContent = scan.notice ? scan.notice : base;
@@ -1167,7 +1168,7 @@ function chain(){
   const tape = scan.closes.map(c => ({y:c}));
   const tapeSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(tape,"var(--accent)")}</svg>`;
   const rows = scan.chain.map(r => `<tr><td>${r.strike}</td><td class="${r.right==="call"?"call":"put"}">${r.right}</td><td>${r.mid.toFixed(2)}</td><td>${pct(r.iv,1)}</td><td>${pct(r.fittedIv,1)}</td><td>${(r.residual*100).toFixed(1)}</td><td>${r.delta.toFixed(2)}</td><td>${r.gamma.toFixed(4)}</td><td>${r.volume}</td><td>${r.openInterest}</td></tr>`).join("");
-  return `<div class="layout split">
+  return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
   </div><div class="scroll" style="margin-top:14px"><table><thead><tr>${["Strike","Side","Mid","IV","Fit","Residual","Delta","Gamma","Vol","OI"].map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
@@ -1179,7 +1180,7 @@ function journal(){
   const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
     <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing journaled yet. Names are recorded only during the cash session.</p>`;
   const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · held plan ${r.durationMin}m</p></article>`).join("");
-  return `<p class="muted">A recommendation is written once, while the session is open. Closing it stores the exit debit you type. Later learning does not change that number.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">A recommendation is written once, while the session is open. Closing it stores the exit debit you type. Later learning does not change that number.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
@@ -1227,7 +1228,7 @@ function learning(){
   const weights = Object.entries(book.weights).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
   const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
-  return `<div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit nudges these from the gap between winners and losers. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
+  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit nudges these from the gap between winners and losers. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
     <div class="card"><h2>What the book actually paid</h2><p class="muted">Pearson of the snapshot frozen at entry versus the locked return. A strong reading is a pathway. It is not used to edit old P&L.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
 }
 
@@ -1248,7 +1249,7 @@ function report(){
   const curve = days.map((d,i) => ({y: days.slice(0,i+1).reduce((s,x)=>s+x.pnl,0)}));
   const chart = curve.length>1 ? `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(curve,"var(--accent)")}</svg>` : `<p class="muted">Equity draws after two locked days.</p>`;
   const list = days.slice().reverse().map(d => `<article class="card"><div class="between note"><span>${d.date}</span><span class="${d.pnl>=0?"call":"put"}">${money(d.pnl)}</span></div><p class="note">${d.n} marks · ${d.wins} green</p></article>`).join("");
-  return `<div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("")}</div>
+  return `<h2 class="page">Report</h2><div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("")}</div>
     <div class="card" style="margin-top:14px"><h2 class="muted">Locked equity, $ per contract</h2>${chart}</div>
     ${days.length?"":`<p class="empty">No locked results yet. The report only counts marks you close.</p>`}
     <div style="display:grid;gap:10px;margin-top:12px">${list}</div>`;
@@ -1258,7 +1259,7 @@ function bind(){
   document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => {
     tab = b.dataset.tab;
     paint();
-    $("view").scrollIntoView({block: "start"});
+    window.scrollTo(0, $("tabs").offsetTop);
   });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = (e) => {
     e.preventDefault();
