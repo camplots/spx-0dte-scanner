@@ -942,7 +942,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
   th, td { text-align:left; padding:8px 10px; }
   th { color:var(--muted); font-weight:500; background:var(--raised); }
   tr + tr td { border-top:1px solid var(--line); }
-  .scroll { overflow:auto; border:1px solid var(--line); border-radius:14px; }
+  .chain { border:1px solid var(--line); border-radius:14px; overflow:hidden; }
+  .pair { display:grid; grid-template-columns:1fr 4.25rem 1fr; gap:8px; align-items:center; padding:8px 10px; }
+  .pair + .pair { border-top:1px solid var(--line); }
+  .pair.head { background:var(--raised); color:var(--muted); font-size:11px; }
+  .pair.atm { background:var(--raised); }
+  .pair .k { text-align:center; font-family:"IBM Plex Mono",monospace; font-weight:600; }
+  .pair.atm .k { color:var(--accent); }
+  .pair .call, .pair .put { font-family:"IBM Plex Mono",monospace; font-size:14px; }
+  .pair .put { text-align:right; }
+  .pair .call span, .pair .put span { display:block; color:var(--muted); font-size:11px; font-weight:400; }
+  .pair.head .put { text-align:right; }
   input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
   svg { width:100%; height:200px; display:block; }
   #view { scroll-margin-top: 72px; }
@@ -1167,11 +1177,24 @@ function chain(){
   const smileSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(smile.map(p=>({y:p.call})),"var(--call)")}${svgLine(smile.map(p=>({y:p.put})),"var(--put)")}${svgLine(smile.map(p=>({y:p.fit})),"var(--accent)")}</svg>`;
   const tape = scan.closes.map(c => ({y:c}));
   const tapeSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(tape,"var(--accent)")}</svg>`;
-  const rows = scan.chain.map(r => `<tr><td>${r.strike}</td><td class="${r.right==="call"?"call":"put"}">${r.right}</td><td>${r.mid.toFixed(2)}</td><td>${pct(r.iv,1)}</td><td>${pct(r.fittedIv,1)}</td><td>${(r.residual*100).toFixed(1)}</td><td>${r.delta.toFixed(2)}</td><td>${r.gamma.toFixed(4)}</td><td>${r.volume}</td><td>${r.openInterest}</td></tr>`).join("");
+  const book = new Map();
+  scan.chain.forEach(r => {
+    const cur = book.get(r.strike) || {strike: r.strike};
+    cur[r.right] = r;
+    book.set(r.strike, cur);
+  });
+  const strikes = [...book.values()].sort((a,b) => b.strike - a.strike);
+  let atm = strikes.length ? strikes[0].strike : scan.features.spot;
+  strikes.forEach(r => { if (Math.abs(r.strike - scan.features.spot) < Math.abs(atm - scan.features.spot)) atm = r.strike; });
+  const wing = (r, right) => {
+    if (!r) return `<span class="muted">—</span>`;
+    return `<div class="${right}"><b>${r.mid.toFixed(2)}</b><span>${pct(r.iv,0)} · Δ ${r.delta.toFixed(2)}</span></div>`;
+  };
+  const pairs = strikes.map(r => `<div class="pair${r.strike===atm?" atm":""}">${wing(r.call,"call")}<div class="k">${r.strike}</div>${wing(r.put,"put")}</div>`).join("");
   return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
-  </div><div class="scroll" style="margin-top:14px"><table><thead><tr>${["Strike","Side","Mid","IV","Fit","Residual","Delta","Gamma","Vol","OI"].map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+  </div><div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
 function journal(){
