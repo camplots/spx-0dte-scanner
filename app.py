@@ -1,16 +1,13 @@
 #!/usr/bin/env python3
 """
-SPX 0DTE opportunity identifier – Render-ready FastAPI version.
-Deploy as a web service on Render.
+SPX 0DTE opportunity identifier – improved version with multi-horizon features and strangles.
 """
 
 from __future__ import annotations
 import numpy as np
 import pandas as pd
-from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Dict, List, Optional, Callable, Tuple
-from pathlib import Path
 from scipy.optimize import minimize
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.responses import JSONResponse
@@ -18,15 +15,13 @@ import io
 
 app = FastAPI(title="SPX 0DTE Opportunity Scanner")
 
-# ============================================================
-# Core functions (same as CLI version)
-# ============================================================
+HORIZONS = [5, 15, 30, 60]
+
 
 def load_snapshot_from_dfs(chain: pd.DataFrame, bars: pd.DataFrame):
-    """Helper when data is already loaded."""
     spot = float(bars["close"].iloc[-1])
     ts = bars.index[-1].to_pydatetime() if isinstance(bars.index, pd.DatetimeIndex) else datetime.now()
-    minutes_to_close = 300.0  # placeholder; compute properly in production
+    minutes_to_close = 300.0
     return chain, bars, spot, ts, minutes_to_close
 
 
@@ -69,6 +64,30 @@ def add_svi_residuals(chain: pd.DataFrame, iv_fn: Callable, spot: float) -> pd.D
     return df
 
 
+def compute_multi_horizon_features(bars: pd.DataFrame) -> Dict[str, float]:
+    feats = {}
+    if bars is None or len(bars) < 5:
+        for h in HORIZONS:
+            feats[f"ret_{h}m"] = 0.0
+        return feats
+
+    closes = bars["close"].astype(float)
+    last = closes.iloc[-1]
+    for h in HORIZONS:
+        if len(closes) > h:
+            feats[f"ret_{h}m"] = last / closes.iloc[-h - 1] - 1.0
+        else:
+            feats[f"ret_{h}m"] = 0.0
+
+    # Simple expected-move proxy from recent realized range
+    if len(closes) >= 30:
+        recent = closes.iloc[-30:]
+        feats["realized_range_30m"] = (recent.max() - recent.min()) / last
+    else:
+        feats["realized_range_30m"] = 0.0
+    return feats
+
+
 def score_single_legs(chain: pd.DataFrame, direction_score: float, max_debit: float = 2.8):
     df = chain[
         (chain["mid"] > 0.08) & (chain["mid"] <= max_debit) &
@@ -80,30 +99,65 @@ def score_single_legs(chain: pd.DataFrame, direction_score: float, max_debit: fl
     df["gamma_per_dollar"] = df["gamma"] / (df["mid"] + 1e-8)
     df["base"] = df["gamma_per_dollar"] * 60
     if "iv_residual" in df.columns:
-        df["residual_boost"] = -df["iv_residual"].fillna(0) * 8
+        df["residual_boost"] = -df["iv_residual"].fillna(0) * 10
     else:
         df["residual_boost"] = 0.0
 
     calls = df[df["right"] == "call"].copy()
     puts = df[df["right"] == "put"].copy()
     if not calls.empty:
-        calls["score"] = calls["base"] + calls["residual_boost"] + max(direction_score, 0) * 15
+        calls["score"] = calls["base"] + calls["residual_boost"] + max(direction_score, 0) * 18
         calls = calls.sort_values("score", ascending=False).head(8)
     if not puts.empty:
-        puts["score"] = puts["base"] + puts["residual_boost"] + max(-direction_score, 0) * 15
+        puts["score"] = puts["base"] + puts["residual_boost"] + max(-direction_score, 0) * 18
         puts = puts.sort_values("score", ascending=False).head(8)
     return calls, puts
 
 
+def generate_strangles(chain: pd.DataFrame, spot: float, max_debit: float = 5.5) -> pd.DataFrame:
+    calls = chain[(chain["right"] == "call") & (chain["strike"] > spot + 10)]
+    puts = chain[(chain["right"] == "put") & (chain["strike"] < spot - 10)]
+    records = []
+    for _, call in calls.iterrows():
+        target = spot - (call["strike"] - spot)
+        if puts.empty:
+            continue
+        put = puts.iloc[(puts["strike"] - target).abs().argsort()[:1]]
+        if put.empty:
+            continue
+        put = put.iloc[0]
+        total = call["mid"] + put["mid"]
+        if total <= 0.2 or total > max_debit:
+            continue
+        width = (call["strike"] - put["strike"]) / 2
+        residual = 0.0
+        if "iv_residual" in call and "iv_residual" in put:
+            residual = (call.get("iv_residual", 0) + put.get("iv_residual", 0)) / 2
+        score = (call["gamma"] + put["gamma"]) / total * 40 - residual * 6
+        records.append({
+            "call_strike": call["strike"],
+            "put_strike": put["strike"],
+            "total_mid": total,
+            "width": width,
+            "score": score,
+            "call_symbol": call.get("symbol", ""),
+            "put_symbol": put.get("symbol", ""),
+        })
+    if not records:
+        return pd.DataFrame()
+    return pd.DataFrame(records).sort_values("score", ascending=False).head(6)
+
+
 def run_pipeline(chain, bars, spot, timestamp, minutes_to_close) -> dict:
     flags = []
-    feats = {}
+    feats = compute_multi_horizon_features(bars)
 
-    if len(bars) >= 16:
-        feats["ret_15m"] = bars["close"].iloc[-1] / bars["close"].iloc[-16] - 1
-    else:
-        feats["ret_15m"] = 0.0
-    feats["direction_score"] = float(np.clip(feats["ret_15m"] * 90, -2.5, 2.5))
+    # Composite direction score from multiple horizons
+    dir_score = 0.0
+    dir_score += feats.get("ret_5m", 0) * 40
+    dir_score += feats.get("ret_15m", 0) * 70
+    dir_score += feats.get("ret_30m", 0) * 40
+    feats["direction_score"] = float(np.clip(dir_score, -3.0, 3.0))
 
     T = max(minutes_to_close / (365.25 * 24 * 60), 1e-6)
     params, iv_fn = calibrate_svi(chain["strike"].values, chain["iv"].values, spot, T)
@@ -116,6 +170,7 @@ def run_pipeline(chain, bars, spot, timestamp, minutes_to_close) -> dict:
         feats["svi_ok"] = 0.0
 
     calls, puts = score_single_legs(chain, feats["direction_score"])
+    strangles = generate_strangles(chain, spot)
 
     return {
         "timestamp": str(timestamp),
@@ -123,23 +178,21 @@ def run_pipeline(chain, bars, spot, timestamp, minutes_to_close) -> dict:
         "features": feats,
         "long_calls": calls[["symbol", "strike", "right", "mid", "iv", "delta", "score"]].to_dict(orient="records") if not calls.empty else [],
         "long_puts": puts[["symbol", "strike", "right", "mid", "iv", "delta", "score"]].to_dict(orient="records") if not puts.empty else [],
+        "strangles": strangles.to_dict(orient="records") if not strangles.empty else [],
         "diagnostics": {
             "direction_score": feats["direction_score"],
             "n_calls": len(calls),
             "n_puts": len(puts),
+            "n_strangles": len(strangles),
             "svi_ok": feats["svi_ok"],
         },
         "quality_flags": flags,
     }
 
 
-# ============================================================
-# API endpoints
-# ============================================================
-
 @app.get("/")
 def root():
-    return {"status": "ok", "message": "SPX 0DTE Opportunity Scanner", "endpoints": ["/health", "/scan"]}
+    return {"status": "ok", "message": "SPX 0DTE Opportunity Scanner (multi-horizon + strangles)", "endpoints": ["/health", "/scan"]}
 
 
 @app.get("/health")
@@ -152,10 +205,6 @@ async def scan(
     chain_file: UploadFile = File(...),
     bars_file: UploadFile = File(...),
 ):
-    """
-    Upload chain.csv/parquet and bars.csv/parquet.
-    Returns ranked opportunities.
-    """
     try:
         chain_bytes = await chain_file.read()
         bars_bytes = await bars_file.read()
