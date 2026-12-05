@@ -343,6 +343,79 @@ def read_flow(chain, spot, as_of, expected_move15, prior):
     }
 
 
+def order_flow(closes, volumes, chain):
+    buy = sell = buy15 = sell15 = delta = 0.0
+    n = len(closes)
+    for i in range(1, n):
+        v = max(0.0, volumes[i] if i < len(volumes) else 0.0)
+        up = closes[i] > closes[i - 1]
+        dn = closes[i] < closes[i - 1]
+        b = v if up else (0.0 if dn else v / 2)
+        s = v if dn else (0.0 if up else v / 2)
+        buy += b
+        sell += s
+        if i >= n - 15:
+            buy15 += b
+            sell15 += s
+        delta += b - s
+
+    def imb(b, s):
+        return (b - s) / (b + s) if b + s > 0 else 0.0
+
+    call_n = call_w = put_n = put_w = 0.0
+    for c in chain:
+        spread = c["ask"] - c["bid"]
+        px = float(c.get("last") or 0)
+        if not (spread > 0.01 and px > 0):
+            continue
+        loc = clamp((px - c["bid"]) / spread, 0, 1)
+        lift = (loc - 0.5) * 2
+        w = max(c["volume"], 1) * max(abs(c["delta"]), 0.05)
+        if c["right"] == "call":
+            call_n += lift * w
+            call_w += w
+        else:
+            put_n += lift * w
+            put_w += w
+    call_lift = call_n / call_w if call_w else 0.0
+    put_lift = put_n / put_w if put_w else 0.0
+    readable = call_w + put_w > 0
+    book = clamp(call_lift - put_lift, -1, 1) if readable else 0.0
+    tape = imb(buy, sell)
+    recent = imb(buy15, sell15)
+    score = clamp(recent * 0.7 + (book * 0.3 if readable else 0), -1, 1)
+    tape_side = "buyers" if recent > 0.12 else "sellers" if recent < -0.12 else "flat"
+    book_side = "none" if not readable else "calls" if book > 0.08 else "puts" if book < -0.08 else "flat"
+    label = "Order flow is balanced. Neither the tape nor the book is leaning."
+    if not readable and tape_side == "buyers":
+        label = "Up-volume is ahead on the last 15 minutes. This chain has no last trade to place on the bid or ask."
+    elif not readable and tape_side == "sellers":
+        label = "Down-volume is ahead on the last 15 minutes. This chain has no last trade to place on the bid or ask."
+    elif not readable:
+        label = "The 1-minute tape is balanced, and this chain has no last trade to place on the bid or ask."
+    elif tape_side == "buyers" and book_side == "calls":
+        label = "Buyers are lifting the tape, and calls last traded toward the ask."
+    elif tape_side == "sellers" and book_side == "puts":
+        label = "Sellers are hitting the tape, and puts last traded toward the ask."
+    elif tape_side == "buyers" and book_side == "puts":
+        label = "The tape is bought, but puts last traded toward the ask. The lean is contested."
+    elif tape_side == "sellers" and book_side == "calls":
+        label = "The tape is sold, but calls last traded toward the ask. The lean is contested."
+    elif tape_side == "buyers":
+        label = "Up-volume is ahead on the last 15 minutes. The option book is not confirming."
+    elif tape_side == "sellers":
+        label = "Down-volume is ahead on the last 15 minutes. The option book is not confirming."
+    elif book_side == "calls":
+        label = "Calls last traded toward the ask. The share tape itself is not confirming."
+    elif book_side == "puts":
+        label = "Puts last traded toward the ask. The share tape itself is not confirming."
+    return {
+        "score": r3(score), "tape": r3(tape), "recent": r3(recent), "book": r3(book),
+        "callLift": r3(call_lift), "putLift": r3(put_lift),
+        "buy": round(buy), "sell": round(sell), "delta": round(delta), "label": label,
+    }
+
+
 def analyze(tape, weights=None, prior=None):
     weights = {**DEFAULT_WEIGHTS, **(weights or {})}
     spot = tape["spot"]
@@ -403,7 +476,8 @@ def analyze(tape, weights=None, prior=None):
     forecast = atm_iv * 0.4 + realized * 0.6 if realized > atm_iv else atm_iv
     expected_move15 = forecast * math.sqrt(15 / YEAR_MIN)
     flow = read_flow(chain, spot, tape["asOf"], expected_move15, prior)
-    direction = clamp(price_dir + ((flow["optImpulse"] * 1.15 + (flow["lead"] * 0.35 if flow["leading"] else 0)) if flow["ready"] else 0), -3, 3)
+    ofi = order_flow(closes, volumes, chain)
+    direction = clamp(price_dir + ((flow["optImpulse"] * 1.15 + (flow["lead"] * 0.35 if flow["leading"] else 0)) if flow["ready"] else 0) + ofi["score"] * 0.5, -3, 3)
 
     features = {
         "spot": spot,
@@ -649,6 +723,7 @@ def analyze(tape, weights=None, prior=None):
         "hurdle": weights["minExpectedReturn"],
         "closes": closes[-120:],
         "volumes": volumes[-120:],
+        "ofi": ofi,
         "flow": flow,
         "quotes": [{k: c[k] for k in ("right", "strike", "mid", "iv", "volume", "delta", "gamma", "thetaPerMin")} for c in chain],
     }
@@ -820,6 +895,7 @@ def load_tape():
                         "right": "call" if side == "calls" else "put",
                         "bid": bid or mid,
                         "ask": ask or mid,
+                        "last": last_px,
                         "iv": float(row.get("impliedVolatility") or 0),
                         "volume": float(row.get("volume") or 0),
                         "openInterest": float(row.get("openInterest") or 0),
@@ -1081,7 +1157,7 @@ function paint(){
     ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)],
     ["Flow", scan.flow && scan.flow.ready ? scan.flow.optImpulse.toFixed(2) : "—"]
   ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("") : "";
-  $("pressure").innerHTML = board ? pressure() : "";
+  $("pressure").innerHTML = board ? pressure() + ofiCard() : "";
   if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
     const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
@@ -1093,6 +1169,25 @@ function paint(){
   const needsScan = tab === "trades" || tab === "chain";
   $("view").innerHTML = (!needsScan || scan) && view ? view() : `<p class="empty">No chain yet.</p>`;
   bind();
+}
+
+function volM(n){
+  const a = Math.abs(n), s = n < 0 ? "-" : "";
+  if (a >= 1e6) return s + (a/1e6).toFixed(1) + "M";
+  if (a >= 1e3) return s + (a/1e3).toFixed(0) + "k";
+  return s + String(Math.round(a));
+}
+function ofiCard(){
+  const o = scan && scan.ofi;
+  if (!o) return "";
+  const x = ((Number(o.score) + 1) / 2) * 100;
+  const tone = o.score >= 0 ? "var(--call)" : "var(--put)";
+  return `<div class="card" style="margin-top:14px"><div class="between"><h2>Order flow</h2><p class="note">${o.score>=0?"+":""}${Number(o.score).toFixed(2)}</p></div>
+    <div style="position:relative;height:8px;background:var(--raised);border-radius:99px;margin-top:12px"><div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--muted)"></div><div style="position:absolute;top:50%;left:${x}%;width:12px;height:12px;border-radius:99px;background:${tone};transform:translate(-50%,-50%)"></div></div>
+    <div class="between note" style="margin-top:8px"><span>Sellers</span><span>Buyers</span></div>
+    <p class="muted" style="font-size:14px">${o.label}</p>
+    <p class="note">15m tape ${(o.recent*100).toFixed(0)} buy side · session delta ${volM(o.delta)} · call quotes ${(o.callLift*100).toFixed(0)} · put quotes ${(o.putLift*100).toFixed(0)}</p>
+    <p class="note">Up-volume versus down-volume on the 1-minute bars, and whether the quote sits on the ask or the bid. Not exchange aggressor prints.</p></div>`;
 }
 
 function pressure(){
@@ -1260,7 +1355,7 @@ function chain(){
   return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
-  </div><div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
+  </div>${ofiCard()}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
 function journal(){
