@@ -13,6 +13,7 @@ import urllib.parse
 import urllib.request
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
+from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from fastapi import FastAPI
@@ -38,7 +39,8 @@ _CRUMB = {"v": "", "at": 0.0}
 _COOL = {"until": 0.0}
 _LOCK = threading.Lock()
 _DISK = "/tmp/spy-desk-last.json"
-_HOSTS = ("https://query2.finance.yahoo.com", "https://query1.finance.yahoo.com")
+_BUNDLE = Path(__file__).resolve().parent / "data" / "spy_last.json"
+_HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
 
@@ -668,6 +670,11 @@ def _crumb(opener):
     for host in _HOSTS:
         try:
             raw = _get(opener, host + "/v1/test/getcrumb").decode().strip()
+        except RuntimeError as exc:
+            if str(exc) == "429":
+                raise
+            last = exc
+            continue
         except Exception as exc:  # noqa: BLE001 — try the other host
             last = exc
             continue
@@ -678,6 +685,18 @@ def _crumb(opener):
     if _CRUMB["v"]:
         return _CRUMB["v"]
     raise RuntimeError("Yahoo refused a session crumb") from last
+
+
+def _session_open():
+    now = datetime.now(ET)
+    if now.weekday() >= 5:
+        return False
+    minute = now.hour * 60 + now.minute
+    return 9 * 60 + 30 <= minute < 16 * 60
+
+
+def _ttl():
+    return 70 if _session_open() else 3 * 3600
 
 
 def _remember(payload):
@@ -711,9 +730,51 @@ def _stale(reason):
     if not saved:
         return None
     stale = dict(saved)
+    stale.pop("live", None)
     when = datetime.fromtimestamp(_CACHE["at"], timezone.utc).astimezone(ET).strftime("%H:%M ET")
-    stale["notice"] = f"Yahoo is rate-limiting this server. Showing the chain from {when}. {reason}"
+    stale["notice"] = f"Yahoo is limiting this server. Showing the stored chain from {when}, not a new print. The journal was not touched."
+    if reason:
+        stale["notice"] = stale["notice"] + " " + reason
     return stale
+
+
+def _bundled_tape():
+    try:
+        return json.loads(_BUNDLE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def _from_tape(tape, notice):
+    prior = _PRIOR if _PRIOR.get("quotes") else None
+    payload = analyze(tape, prior=prior)
+    quotes = payload.pop("quotes")
+    if not payload["flow"].get("holdPrior"):
+        _PRIOR["spot"] = tape["spot"]
+        _PRIOR["asOf"] = tape["asOf"]
+        _PRIOR["quotes"] = quotes
+        _PRIOR["history"] = payload["flow"]["history"]
+    payload["flow"].pop("holdPrior", None)
+    payload["source"] = "stored-spy"
+    payload["contractCount"] = len(tape["contracts"])
+    payload["notice"] = notice
+    return payload
+
+
+def _fallback(notice):
+    saved = _stale(notice) if notice else None
+    if saved:
+        return saved
+    cached = _saved()
+    if cached:
+        out = dict(cached)
+        out.pop("live", None)
+        out["notice"] = notice
+        return out
+    tape = _bundled_tape()
+    if not tape:
+        raise RuntimeError("No stored chain, and Yahoo did not return one.")
+    return _from_tape(tape, notice)
 
 
 def load_tape():
@@ -760,35 +821,36 @@ def load_tape():
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
             }
-        except Exception as exc:  # noqa: BLE001 — fall through to the other Yahoo host
+        except RuntimeError as exc:
+            if str(exc) == "429":
+                raise
             last = exc
-            time.sleep(1.2)
-    if isinstance(last, RuntimeError) and str(last) == "429":
-        raise last
+        except Exception as exc:  # noqa: BLE001 — one other host, but never after a rate limit
+            last = exc
     raise RuntimeError("429" if last and "429" in str(last) else (str(last) if last else "Yahoo chain failed"))
 
 
 def scan_payload():
     with _LOCK:
         now = time.time()
+        if not _session_open():
+            cached = _saved()
+            if cached and now - _CACHE["at"] < _ttl():
+                return cached
+            payload = _fallback("")
+            payload["live"] = False
+            _remember(payload)
+            return payload
         if now < _COOL["until"]:
-            stale = _stale("Next live read is on a cool-down.")
-            if stale:
-                return stale
-            raise RuntimeError("Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost.")
+            return _fallback("Next live read is on a cool-down.")
         cached = _saved()
-        if cached and now - _CACHE["at"] < 55:
+        if cached and cached.get("live") and now - _CACHE["at"] < _ttl():
             return cached
         try:
             tape = load_tape()
         except Exception as exc:
-            _COOL["until"] = time.time() + 90
-            stale = _stale("Next live read in about a minute.")
-            if stale:
-                return stale
-            if "429" in str(exc):
-                raise RuntimeError("Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost.") from exc
-            raise
+            _COOL["until"] = time.time() + (600 if "429" in str(exc) else 120)
+            return _fallback("Next live read is paused so the limit can clear.")
         prior = _PRIOR if _PRIOR.get("quotes") else None
         payload = analyze(tape, prior=prior)
         quotes = payload.pop("quotes")
@@ -801,6 +863,7 @@ def scan_payload():
         payload["source"] = "yahoo-spy"
         payload["contractCount"] = len(tape["contracts"])
         payload["notice"] = ""
+        payload["live"] = True
         _remember(payload)
         _COOL["until"] = 0.0
         return payload
@@ -818,7 +881,7 @@ def api_scan():
     except Exception as exc:  # noqa: BLE001 — surface the fetch failure to the desk
         msg = str(exc)
         if "429" in msg or "rate-limit" in msg.lower():
-            msg = "Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost."
+            msg = "Yahoo is limiting this server. The stored chain will show once this deploy is live. The journal was not touched."
         return JSONResponse({"error": msg}, status_code=503)
 
 
@@ -962,7 +1025,7 @@ async function run(){
     const res = await fetch("/api/scan");
     let data = {};
     try { data = await res.json(); }
-    catch { data = { error: res.status === 429 ? "Yahoo is rate-limiting this server (429). Wait a minute and scan again. Nothing in the journal was lost." : "Scan failed (" + res.status + ")" }; }
+    catch { data = { error: res.status === 429 ? "Yahoo is limiting this server. Showing the stored chain if one is already loaded. The journal was not touched." : "Scan failed (" + res.status + ")" }; }
     if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
     const ids = [...data.ideas, ...data.combos].map(i => i.id);
     const fresh = ids.filter(id => !seen.has(id));
