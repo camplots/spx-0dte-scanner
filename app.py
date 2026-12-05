@@ -1155,6 +1155,30 @@ function trades(){
   </aside></div>`;
 }
 
+function tapeChart(closes){
+  const ys = closes.filter(c => typeof c === "number" && c > 0);
+  if (ys.length < 2) return "";
+  const min = Math.min(...ys), max = Math.max(...ys), last = ys[ys.length-1];
+  const pad = Math.max((max-min)*0.12, 0.15);
+  const lo = min - pad, hi = max + pad, span = hi - lo || 1;
+  const W = 340, H = 168, L = 52, R = 8, T = 14, B = 10;
+  const X = i => L + (i/(ys.length-1))*(W-L-R);
+  const Y = p => T + (1-(p-lo)/span)*(H-T-B);
+  const d = ys.map((p,i) => (i?"L":"M")+X(i).toFixed(1)+" "+Y(p).toFixed(1)).join(" ");
+  const step = span > 6 ? 1 : span > 2 ? 0.5 : 0.25;
+  let lines = "";
+  for (let p = Math.ceil(lo/step)*step; p < hi; p += step) {
+    const y = Y(p);
+    lines += `<line x1="${L}" x2="${W-R}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="var(--line)" stroke-width="1"/>`;
+    lines += `<text x="${L-6}" y="${(y+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${p.toFixed(2)}</text>`;
+  }
+  const ly = Y(last);
+  lines += `<line x1="${L}" x2="${W-R}" y1="${ly.toFixed(1)}" y2="${ly.toFixed(1)}" stroke="var(--accent)" stroke-dasharray="3 3" stroke-width="1"/>`;
+  lines += `<text x="${W-R}" y="${(ly-4).toFixed(1)}" text-anchor="end" fill="var(--accent)" font-size="10" font-family="IBM Plex Mono,monospace">${last.toFixed(2)}</text>`;
+  return `<svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${lines}<path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.6"/></svg>
+    <p class="note">High ${max.toFixed(2)} · Low ${min.toFixed(2)} · Last ${last.toFixed(2)}</p>`;
+}
+
 function svgLine(series, color){
   const ys = series.filter(p => p.y!=null).map(p => p.y);
   if (ys.length < 2) return "";
@@ -1175,8 +1199,7 @@ function chain(){
   });
   const smile = [...by.values()].sort((a,b)=>a.strike-b.strike);
   const smileSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(smile.map(p=>({y:p.call})),"var(--call)")}${svgLine(smile.map(p=>({y:p.put})),"var(--put)")}${svgLine(smile.map(p=>({y:p.fit})),"var(--accent)")}</svg>`;
-  const tape = scan.closes.map(c => ({y:c}));
-  const tapeSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(tape,"var(--accent)")}</svg>`;
+  const tapeSvg = tapeChart(scan.closes);
   const book = new Map();
   scan.chain.forEach(r => {
     const cur = book.get(r.strike) || {strike: r.strike};
