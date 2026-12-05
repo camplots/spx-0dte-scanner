@@ -26,10 +26,12 @@ DEFAULT_WEIGHTS = {
     "expectedReturn": 42.0,
     "direction": 10.0,
     "ivRv": 12.0,
+    "flow": 12.0,
     "minExpectedReturn": 0.04,
 }
 
 _CACHE: dict = {"at": 0.0, "payload": None}
+_PRIOR = {"spot": None, "asOf": None, "quotes": [], "history": []}
 
 
 def clamp(n, lo, hi):
@@ -215,7 +217,118 @@ def r3(n):
     return round(n * 1000) / 1000
 
 
-def analyze(tape, weights=None):
+def _blank_flow(label, history):
+    return {
+        "ready": False, "minutes": 0, "dSpot": 0, "optImpulse": 0, "spotImpulse": 0, "lead": 0,
+        "callPremium": 0, "putPremium": 0, "callPrints": 0, "putPrints": 0, "callRich": 0, "putRich": 0,
+        "skewShift": 0, "persistence": 0, "building": False, "leading": False, "label": label,
+        "strikes": [], "history": history,
+    }
+
+
+def _wing_iv(rows, spot, right):
+    xs = [r["iv"] for r in rows if r["right"] == right and (r["strike"] > spot * 1.004 if right == "call" else r["strike"] < spot * 0.996)]
+    return median(xs)
+
+
+def read_flow(chain, spot, as_of, expected_move15, prior):
+    if not prior or not prior.get("quotes"):
+        return _blank_flow("First chain is the baseline. The next pass reads premium the spot move does not explain.", [])
+    try:
+        minutes = (datetime.fromisoformat(as_of) - datetime.fromisoformat(prior["asOf"])).total_seconds() / 60
+    except Exception:
+        minutes = 0
+    if not math.isfinite(minutes) or minutes > 90 or minutes < 0.02:
+        label = "Last chain is too old to read a shift. This pass starts the tape again." if minutes > 90 else "Waiting on a real gap between chains."
+        return _blank_flow(label, [])
+    prev = {f"{q['right']}:{q['strike']}": q for q in prior["quotes"]}
+    d_s = spot - prior["spot"]
+    num = den = call_prem = put_prem = call_prints = put_prints = 0.0
+    call_rich_n = call_rich_d = put_rich_n = put_rich_d = 0.0
+    strikes = []
+    for c in chain:
+        p = prev.get(f"{c['right']}:{c['strike']}")
+        if not p:
+            continue
+        expected = p["mid"] + p["delta"] * d_s + 0.5 * p["gamma"] * d_s * d_s + p["thetaPerMin"] * minutes
+        residual = c["mid"] - expected
+        d_vol = max(0.0, c["volume"] - p["volume"])
+        d_iv = c["iv"] - p["iv"]
+        w = d_vol if d_vol > 0 else 0.2
+        edge = residual / max(p["mid"], 0.05)
+        sign = 1 if c["right"] == "call" else -1
+        num += edge * sign * w
+        den += w
+        if c["right"] == "call":
+            call_prem += d_vol * c["mid"]
+            call_prints += d_vol
+            call_rich_n += residual * w
+            call_rich_d += w
+        else:
+            put_prem += d_vol * c["mid"]
+            put_prints += d_vol
+            put_rich_n += residual * w
+            put_rich_d += w
+        strikes.append({"strike": c["strike"], "right": c["right"], "residual": residual, "dVol": d_vol, "dIv": d_iv, "w": w})
+    if den <= 0:
+        return _blank_flow("No overlapping strikes to compare.", prior.get("history") or [])
+    quote_impulse = clamp((num / den) / 0.04, -1, 1)
+    printed = call_prints + put_prints
+    print_impulse = clamp(((call_prem - put_prem) / max(call_prem + put_prem, 1)) / 0.4, -1, 1) if printed >= 25 else 0
+    w_print = 0.4 if printed >= 25 else 0
+    opt_impulse = clamp(quote_impulse * (1 - w_print) + print_impulse * w_print, -1, 1)
+    if minutes > 20:
+        opt_impulse *= 0.6
+    spot_ret = d_s / prior["spot"] if prior["spot"] else 0
+    spot_impulse = clamp(spot_ret / max(expected_move15, 0.0008), -1, 1)
+    lead = clamp(opt_impulse - spot_impulse, -1, 1)
+    history = list(prior.get("history") or [])
+    history.append({"t": as_of, "impulse": r3(opt_impulse), "spotRet": r3(spot_ret)})
+    history = history[-8:]
+    side_sign = 0 if opt_impulse == 0 else (1 if opt_impulse > 0 else -1)
+    recent = history[-4:]
+    held = 0 if side_sign == 0 else sum(1 for h in recent if (1 if h["impulse"] > 0 else -1 if h["impulse"] < 0 else 0) == side_sign and abs(h["impulse"]) >= 0.12)
+    persistence = side_sign * clamp(held / 4, 0, 1)
+    prev_impulse = prior["history"][-1]["impulse"] if prior.get("history") else 0
+    building = abs(opt_impulse) >= 0.22 and held >= 2 and abs(opt_impulse) + 0.04 >= abs(prev_impulse)
+    spot_sign = 0 if spot_impulse == 0 else (1 if spot_impulse > 0 else -1)
+    opposed = abs(opt_impulse) >= 0.25 and side_sign != 0 and spot_sign != 0 and spot_sign != side_sign and abs(spot_impulse) > 0.35
+    leading = abs(opt_impulse) >= 0.25 and not opposed and abs(spot_impulse) < max(0.22, abs(opt_impulse) * 0.65)
+    skew_shift = _wing_iv(chain, spot, "put") - _wing_iv(chain, spot, "call") - (_wing_iv(prior["quotes"], prior["spot"], "put") - _wing_iv(prior["quotes"], prior["spot"], "call"))
+    side = "call" if opt_impulse > 0.12 else "put" if opt_impulse < -0.12 else "flat"
+    label = "Quotes are tracking the spot. No extra demand on either wing yet."
+    if side != "flat":
+        name = "Call" if side == "call" else "Put"
+        names = name + "s"
+        if leading and building:
+            label = f"{names} are being paid up ahead of the spot, and that bid has held across the last reads."
+        elif leading:
+            label = f"{name} premium is richer than the spot move explains. The tape has not caught up."
+        elif opposed:
+            label = "Option demand and the spot are pulling apart. Treat the lean as contested."
+        elif building:
+            label = f"{name} demand is building, and the spot is already moving with it."
+        else:
+            label = f"{names} are slightly richer than the hedge. Not a lead yet."
+    if minutes > 20:
+        label += " The gap between chains was long, so this read is softer."
+    strikes.sort(key=lambda s: abs(s["residual"]) * s["w"], reverse=True)
+    top = [{
+        "strike": s["strike"], "right": s["right"], "residual": r3(s["residual"]),
+        "dVol": round(s["dVol"]), "dIv": r3(s["dIv"]),
+    } for s in strikes[:6]]
+    return {
+        "ready": True, "minutes": r3(minutes), "dSpot": r3(d_s), "optImpulse": r3(opt_impulse),
+        "spotImpulse": r3(spot_impulse), "lead": r3(lead), "callPremium": r2(call_prem), "putPremium": r2(put_prem),
+        "callPrints": round(call_prints), "putPrints": round(put_prints),
+        "callRich": r3(call_rich_n / call_rich_d if call_rich_d else 0),
+        "putRich": r3(put_rich_n / put_rich_d if put_rich_d else 0),
+        "skewShift": r3(skew_shift), "persistence": r3(persistence), "building": building, "leading": leading,
+        "label": label, "strikes": top, "history": history,
+    }
+
+
+def analyze(tape, weights=None, prior=None):
     weights = {**DEFAULT_WEIGHTS, **(weights or {})}
     spot = tape["spot"]
     now = datetime.fromisoformat(tape["asOf"].replace("Z", "+00:00"))
@@ -265,13 +378,16 @@ def analyze(tape, weights=None):
     call_vol = sum(c["volume"] for c in calls)
     put_vol = sum(c["volume"] for c in puts)
     ret5, ret15, ret30 = ret(closes, 5), ret(closes, 15), ret(closes, 30)
-    direction = clamp(ret5 * 80 + ret15 * 120 + ret30 * 60, -3, 3)
+    price_dir = clamp(ret5 * 80 + ret15 * 120 + ret30 * 60, -3, 3)
     forecast = atm_iv * 0.4 + realized * 0.6 if realized > atm_iv else atm_iv
+    expected_move15 = forecast * math.sqrt(15 / YEAR_MIN)
+    flow = read_flow(chain, spot, tape["asOf"], expected_move15, prior)
+    direction = clamp(price_dir + ((flow["optImpulse"] * 1.15 + (flow["lead"] * 0.35 if flow["leading"] else 0)) if flow["ready"] else 0), -3, 3)
 
     features = {
         "spot": spot,
         "atmIv": atm_iv,
-        "expectedMove15": forecast * math.sqrt(15 / YEAR_MIN),
+        "expectedMove15": expected_move15,
         "expectedMove30": forecast * math.sqrt(30 / YEAR_MIN),
         "expectedMove60": forecast * math.sqrt(60 / YEAR_MIN),
         "ret5": ret5,
@@ -318,6 +434,7 @@ def analyze(tape, weights=None):
         if wide or ask < 0.08 or ask > 3.4:
             continue
         align = direction if c["right"] == "call" else -direction
+        flow_align = (flow["optImpulse"] if c["right"] == "call" else -flow["optImpulse"]) if flow["ready"] else 0
         horizons = []
         for mins in (10, 15, 25, 40, 60):
             m = min(mins, hold_cap)
@@ -347,8 +464,17 @@ def analyze(tape, weights=None):
             - c["residual"] * weights["residual"]
             + picked["ev"] * weights["expectedReturn"]
             + max(align, 0) * weights["direction"]
+            + max(flow_align, 0) * weights.get("flow", 12)
             + max(features["ivRvGap"], 0) * weights["ivRv"]
         )
+        thesis = (
+            f"residual {c['residual'] * 100:.1f} vol pts vs the fit · "
+            f"path {forecast * 100:.0f}% vs mark {c['iv'] * 100:.0f}% · "
+            f"pay the ask ${ask:.2f}, target needs {picked['need'] * 100:.2f}% inside a {picked['band'] * 100:.2f}% band · "
+            f"reprice already includes ~${picked['theta']:.2f} of decay"
+        )
+        if flow["ready"] and flow_align > 0.2:
+            thesis += " · " + ("option demand is ahead of the spot on this side" if flow["leading"] else "option demand leans this side")
         idea = {
             "id": f"{c['right']}-{c['strike']}",
             "kind": "single",
@@ -364,16 +490,12 @@ def analyze(tape, weights=None):
             "score": score,
             "netDelta": r3(c["delta"]),
             "residual": c["residual"],
-            "thesis": (
-                f"residual {c['residual'] * 100:.1f} vol pts vs the fit · "
-                f"path {forecast * 100:.0f}% vs mark {c['iv'] * 100:.0f}% · "
-                f"pay the ask ${ask:.2f}, target needs {picked['need'] * 100:.2f}% inside a {picked['band'] * 100:.2f}% band · "
-                f"reprice already includes ~${picked['theta']:.2f} of decay"
-            ),
+            "thesis": thesis,
             "snap": {
                 "residual": r3(c["residual"]),
                 "ivRvGap": r3(features["ivRvGap"]),
                 "directionAlign": r3(align),
+                "flowAlign": r3(flow_align),
                 "gammaPerDollar": r3(g_per),
                 "expectedReturn": r3(picked["ev"]),
                 "range30": r3(range30),
@@ -437,7 +559,7 @@ def analyze(tape, weights=None):
                         "durationMin": duration,
                         "requiredMove": need,
                         "band": band,
-                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 - abs(net_delta) * 8,
+                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8,
                         "netDelta": r3(net_delta),
                         "residual": residual,
                         "thesis": (
@@ -505,6 +627,8 @@ def analyze(tape, weights=None):
         "watch": watch,
         "hurdle": weights["minExpectedReturn"],
         "closes": closes[-120:],
+        "flow": flow,
+        "quotes": [{k: c[k] for k in ("right", "strike", "mid", "iv", "volume", "delta", "gamma", "thetaPerMin")} for c in chain],
     }
 
 
@@ -567,10 +691,16 @@ import urllib.parse  # noqa: E402  — used by load_tape
 
 def scan_payload():
     now = time.time()
-    if _CACHE["payload"] and now - _CACHE["at"] < 45:
+    if _CACHE["payload"] and now - _CACHE["at"] < 15:
         return _CACHE["payload"]
     tape = load_tape()
-    payload = analyze(tape)
+    prior = _PRIOR if _PRIOR.get("quotes") else None
+    payload = analyze(tape, prior=prior)
+    quotes = payload.pop("quotes")
+    _PRIOR["spot"] = tape["spot"]
+    _PRIOR["asOf"] = tape["asOf"]
+    _PRIOR["quotes"] = quotes
+    _PRIOR["history"] = payload["flow"]["history"]
     payload["source"] = "yahoo-spy"
     payload["contractCount"] = len(tape["contracts"])
     _CACHE["at"] = now
@@ -667,6 +797,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </div>
   <div class="stats" id="stats"></div>
+  <div id="pressure"></div>
   <p class="note" id="note">Waiting on the chain</p>
 </header>
 <nav id="tabs"></nav>
@@ -674,8 +805,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <script>
 const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learning"],["report","Report"]];
 const KEY = "rail-book-v1";
-const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, minExpectedReturn:0.04};
-let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false;
+const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
+let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
 let book = loadBook();
 const $ = (id) => document.getElementById(id);
 
@@ -729,7 +860,10 @@ async function run(){
     if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
     const ids = [...data.ideas, ...data.combos].map(i => i.id);
     const fresh = ids.filter(id => !seen.has(id));
+    const hot = data.flow && data.flow.ready && data.flow.leading && data.flow.building;
     if (seen.size && fresh.length && data.features.marketOpen && soundOn && armed) chime();
+    else if (hot && !flowHot && data.features.marketOpen && soundOn && armed) chime();
+    flowHot = hot;
     seen = new Set(ids);
     if (data.features.marketOpen) ingest([...data.ideas, ...data.combos]);
     scan = data;
@@ -749,8 +883,10 @@ function paint(){
     ["Spot", f.spot.toFixed(2)], ["Expiry", f.sameDay ? "0DTE" : f.expiryLabel],
     ["Session", f.marketOpen ? "Open" : "Closed"], ["ATM IV", pct(f.atmIv,1)],
     ["Forecast", pct(f.forecastVol,1)], ["30m band", pct(f.expectedMove30)],
-    ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)]
+    ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)],
+    ["Flow", scan.flow && scan.flow.ready ? scan.flow.optImpulse.toFixed(2) : "—"]
   ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("") : "";
+  $("pressure").innerHTML = pressure();
   if (f) {
     const when = new Date(f.asOf).toLocaleTimeString();
     $("note").textContent = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
@@ -758,6 +894,23 @@ function paint(){
   const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
   $("view").innerHTML = scan ? view() : `<p class="empty">No chain yet.</p>`;
   bind();
+}
+
+function pressure(){
+  const flow = scan && scan.flow;
+  if (!flow) return "";
+  const x = ((flow.optImpulse + 1) / 2) * 100;
+  const tone = flow.optImpulse >= 0 ? "var(--call)" : "var(--put)";
+  const strikes = (flow.strikes || []).map(s => `<div class="between note"><span class="${s.right==="call"?"call":"put"}">${s.strike} ${s.right==="call"?"Call":"Put"}</span><span>${s.residual>=0?"+":""}${Number(s.residual).toFixed(2)} unexplained · ${s.dVol} new</span></div>`).join("");
+  const bars = (flow.history || []).map(h => `<div style="width:8px;height:${Math.max(12, Math.abs(h.impulse)*100)}%;background:${h.impulse>=0?"var(--call)":"var(--put)"};border-radius:2px"></div>`).join("");
+  const tag = flow.ready ? `${flow.optImpulse>0.12?"calls":flow.optImpulse<-0.12?"puts":"flat"} ${flow.optImpulse.toFixed(2)}` : "baseline";
+  return `<div class="card" style="margin-top:14px"><div class="between"><h2>Options pressure</h2><p class="note">${tag}${flow.leading?" · leading":""}${flow.building?" · building":""}</p></div>
+    <div style="position:relative;height:8px;background:var(--raised);border-radius:99px;margin-top:12px"><div style="position:absolute;left:50%;top:0;bottom:0;width:1px;background:var(--muted)"></div><div style="position:absolute;top:50%;left:${x}%;width:12px;height:12px;border-radius:99px;background:${tone};transform:translate(-50%,-50%)"></div></div>
+    <div class="between note" style="margin-top:8px"><span>Puts paid up</span><span>Calls paid up</span></div>
+    <p class="muted" style="font-size:14px">${flow.label}</p>
+    ${flow.ready ? `<p class="note">Spot ${flow.dSpot>=0?"+":""}${Number(flow.dSpot).toFixed(2)} · call prints ${money(flow.callPremium)} (${flow.callPrints}) · put prints ${money(flow.putPremium)} (${flow.putPrints}) · skew ${(flow.skewShift*100).toFixed(1)} vol pts</p>` : ""}
+    ${bars ? `<div style="display:flex;align-items:flex-end;gap:4px;height:32px;margin-top:10px">${bars}</div>` : ""}
+    <div style="display:grid;gap:4px;margin-top:8px">${strikes}</div></div>`;
 }
 
 function card(idea, muted){
@@ -809,7 +962,7 @@ function trades(){
       <li>The path uses forecast vol: ATM IV, blended toward the range-annualized tape when the last 30 minutes were wider than implied.</li>
       <li>You pay the ask. The exit is haircut by half the spread. Decay is the shorter time left in that reprice.</li>
       <li>Take-profit is cut until the move it needs sits inside the smaller of the forecast move and the recent range.</li>
-      <li>A vol-pop is only given a chance when forecast vol is already above the mark.</li>
+      <li>Direction also uses premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts. The name still has to clear the hurdle.</li>
       <li>Combos are long calls and long puts only, one or two each, net delta inside 0.12. No credit, no spreads.</li>
     </ul>
     <p class="note">Surface RMSE ${f.sviError.toFixed(4)} · skew ${pct(f.ivSkew,1)} · call/put volume ${f.pcVolume.toFixed(2)} · forecast ${pct(f.forecastVol,1)}</p>
@@ -880,6 +1033,7 @@ function refit(){
   nudge("residual","residual", false);
   nudge("ivRv","ivRvGap", true);
   nudge("direction","directionAlign", true);
+  nudge("flow","flowAlign", true);
   nudge("gammaPerDollar","gammaPerDollar", true);
   nudge("expectedReturn","expectedReturn", true);
   next.minExpectedReturn = win.length < lose.length
@@ -893,7 +1047,7 @@ function refit(){
 
 function learning(){
   const closed = book.rows.filter(r => r.status==="closed");
-  const keys = ["residual","ivRvGap","directionAlign","gammaPerDollar","range30","atmIv","skew","pcVolume","moneyness"];
+  const keys = ["residual","ivRvGap","directionAlign","flowAlign","gammaPerDollar","range30","atmIv","skew","pcVolume","moneyness"];
   const corr = keys.map(key => ({key, rho: pearson(closed.map(r => (r.snap||{})[key]||0), closed.map(r => r.realizedReturn||0)), n: closed.length}));
   const weights = Object.entries(book.weights).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
