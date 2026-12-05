@@ -841,6 +841,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   body { margin:0; background:var(--bg); color:var(--fg); font-family:"IBM Plex Sans",system-ui,sans-serif; }
   button { font:inherit; cursor:pointer; }
   header, nav, section { padding:16px; }
+  .shelf { padding:12px 16px 0; }
   header { border-bottom:1px solid var(--line); }
   .kicker { font-family:"IBM Plex Mono",monospace; letter-spacing:.16em; color:var(--accent); font-size:12px; margin:0; }
   h1 { font-size:26px; margin:4px 0; }
@@ -852,15 +853,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
   button.solid:disabled { opacity:.5; }
   .stats { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:14px; }
-  @media (min-width:720px) { .stats { grid-template-columns:repeat(5,1fr); } header, nav, section { padding:16px 24px; } }
+  @media (min-width:720px) { .stats { grid-template-columns:repeat(5,1fr); } header, nav, section, .shelf { padding:16px 24px; } .shelf { padding-top:12px; padding-bottom:0; } }
   .stat, .card, .empty { background:var(--surface); border:1px solid var(--line); border-radius:14px; }
   .stat { padding:8px 12px; }
   .stat b { display:block; font-family:"IBM Plex Mono",monospace; font-weight:500; }
   .stat span, .muted, .note { color:var(--muted); }
   .note { font-family:"IBM Plex Mono",monospace; font-size:12px; }
-  nav { display:flex; gap:8px; overflow:auto; border-bottom:1px solid var(--line); }
-  nav button { border:0; border-radius:14px; padding:8px 14px; background:var(--surface); color:var(--muted); white-space:nowrap; }
-  nav button.on { background:var(--accent); color:var(--ink); }
+  nav { display:grid; grid-template-columns:repeat(5, minmax(0, 1fr)); gap:6px; position:sticky; top:0; z-index:5; background:var(--bg); border-bottom:1px solid var(--line); }
+  nav button { border:0; border-radius:12px; padding:10px 2px; background:var(--surface); color:var(--muted); text-align:center; font-size:13px; line-height:1.1; }
+  nav button.on { background:var(--accent); color:var(--ink); font-weight:600; }
   .layout { display:grid; gap:14px; }
   @media (min-width:960px) { .layout { grid-template-columns:1fr 280px; } .split { grid-template-columns:1fr 1fr; } }
   .card, .empty { padding:14px; }
@@ -890,21 +891,23 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div>
       <p class="kicker">RAIL</p>
       <h1>SPY front-expiry desk</h1>
-      <p class="lede">Long premium only. A name is a trade only when the path still has positive expectancy after the spread and the time left, and the take-profit fits inside the forecast band.</p>
+      <p class="lede">Long premium only. Shown as a trade only when expectancy stays positive after the spread and the time left.</p>
     </div>
     <div class="row">
       <button class="ghost" id="sound">Sound on</button>
       <button class="solid" id="scan">Scan now</button>
     </div>
   </div>
-  <div class="stats" id="stats"></div>
-  <div id="pressure"></div>
-  <p class="note" id="note">Waiting on the chain</p>
 </header>
 <nav id="tabs"></nav>
+<div class="shelf">
+  <p class="note" id="note">Waiting on the chain</p>
+  <div class="stats" id="stats"></div>
+  <div id="pressure"></div>
+</div>
 <section id="view"></section>
 <script>
-const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learning"],["report","Report"]];
+const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learn"],["report","Report"]];
 const KEY = "rail-book-v1";
 const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
 let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
