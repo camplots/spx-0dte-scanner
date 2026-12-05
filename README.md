@@ -1,28 +1,5 @@
-# Deploy SPX 0DTE Scanner to Render
+# SPY front-expiry desk
 
-## Steps
+Render web service. Open the site root. It pulls the SPY chain from Yahoo (no account), scores long calls, long puts, and long-only straddles/strangles, and only shows a name as a trade when expected return clears the hurdle after the spread and the take-profit fits inside the forecast band.
 
-1. Create a new GitHub repository and push these files:
-   - `app.py`
-   - `requirements.txt`
-   - `render.yaml` (optional)
-
-2. In Render dashboard:
-   - New → Web Service
-   - Connect your GitHub repo
-   - Runtime: Python
-   - Build Command: `pip install -r requirements.txt`
-   - Start Command: `uvicorn app:app --host 0.0.0.0 --port $PORT`
-
-3. Deploy. Once live, test with:
-   - GET `/health`
-   - POST `/scan` with two files: `chain_file` and `bars_file`
-
-## Local test
-
-```bash
-pip install -r requirements.txt
-uvicorn app:app --reload
-```
-
-Then open http://localhost:8000/docs for interactive API.
+Journal, learning, and the report live in the browser. Closing a mark locks that result. A later refit does not rewrite it.

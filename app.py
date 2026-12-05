@@ -1,79 +1,953 @@
 #!/usr/bin/env python3
-"""
-SPX 0DTE Scanner – minimal working version.
-"""
-from fastapi import FastAPI
-from fastapi.responses import HTMLResponse
-import sqlite3
-from pathlib import Path
+"""SPY front-expiry desk. Long premium only. Positive expectancy or it is not a trade."""
+
+from __future__ import annotations
+
 import json
+import math
+import random
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime, timezone
+from http.cookiejar import CookieJar
+from zoneinfo import ZoneInfo
 
-app = FastAPI(title="SPX 0DTE Scanner")
+from fastapi import FastAPI
+from fastapi.responses import HTMLResponse, JSONResponse
 
-DB_PATH = Path("/tmp/scanner.db")
+app = FastAPI(title="SPY 0DTE Desk")
 
-def init_db():
+YEAR_MIN = 365.25 * 24 * 60
+ET = ZoneInfo("America/New_York")
+DEFAULT_WEIGHTS = {
+    "gammaPerDollar": 18.0,
+    "residual": 14.0,
+    "expectedReturn": 42.0,
+    "direction": 10.0,
+    "ivRv": 12.0,
+    "minExpectedReturn": 0.04,
+}
+
+_CACHE: dict = {"at": 0.0, "payload": None}
+
+
+def clamp(n, lo, hi):
+    return max(lo, min(hi, n))
+
+
+def n_cdf(x: float) -> float:
+    a1, a2, a3, a4, a5, p = 0.254829592, -0.284496736, 1.421413741, -1.453152027, 1.061405429, 0.3275911
+    sign = -1 if x < 0 else 1
+    t = 1 / (1 + p * abs(x))
+    y = 1 - ((((a5 * t + a4) * t + a3) * t + a2) * t + a1) * t * math.exp(-x * x / 2)
+    return 0.5 * (1 + sign * y)
+
+
+def n_pdf(x: float) -> float:
+    return math.exp(-0.5 * x * x) / math.sqrt(2 * math.pi)
+
+
+def d1(s, k, t, sig):
+    if t <= 1e-8 or sig <= 1e-6:
+        return 8 if s >= k else -8
+    return (math.log(s / k) + 0.5 * sig * sig * t) / (sig * math.sqrt(t))
+
+
+def bs_price(s, k, t, sig, right):
+    if t <= 1e-8:
+        return max(0.0, s - k if right == "call" else k - s)
+    dd1 = d1(s, k, t, sig)
+    dd2 = dd1 - sig * math.sqrt(t)
+    call = s * n_cdf(dd1) - k * n_cdf(dd2)
+    return max(call, 0.0) if right == "call" else max(call - s + k, 0.0)
+
+
+def greeks(s, k, t, sig, right):
+    sig = max(sig, 1e-4)
+    tt = max(t, 1e-8)
+    dd1 = d1(s, k, tt, sig)
+    gamma = n_pdf(dd1) / (s * sig * math.sqrt(tt))
+    call_delta = n_cdf(dd1)
+    delta = call_delta if right == "call" else call_delta - 1
+    theta_year = (-s * n_pdf(dd1) * sig) / (2 * math.sqrt(tt))
+    return delta, gamma if math.isfinite(gamma) else 0.0, theta_year / YEAR_MIN
+
+
+def gauss(rng: random.Random):
+    u = v = 0.0
+    while u == 0:
+        u = rng.random()
+    while v == 0:
+        v = rng.random()
+    return math.sqrt(-2 * math.log(u)) * math.cos(2 * math.pi * v)
+
+
+def median(xs):
+    if not xs:
+        return 0.0
+    s = sorted(xs)
+    return s[len(s) // 2]
+
+
+def svi_w(k, p):
+    x = k - p["m"]
+    return p["a"] + p["b"] * (p["rho"] * x + math.sqrt(x * x + p["sigma"] * p["sigma"]))
+
+
+def fit_svi(pts):
+    w0 = max(median([p["w"] for p in pts]) or 1e-4, 1e-8)
+    if len(pts) < 5:
+        return {"a": w0, "b": w0, "rho": -0.2, "m": 0.0, "sigma": 0.1}, 1.0
+    best = {"a": w0 * 0.55, "b": max(w0 * 1.1, 1e-6), "rho": -0.3, "m": 0.0, "sigma": 0.12}
+    scale = {"a": w0, "b": w0, "rho": 0.2, "m": 0.04, "sigma": 0.06}
+
+    def loss(p):
+        if p["b"] <= 0 or p["sigma"] <= 0.01 or abs(p["rho"]) >= 0.999:
+            return 1e9
+        if p["b"] * (1 + abs(p["rho"])) > 4:
+            return 1e6
+        s = 0.0
+        for pt in pts:
+            w = svi_w(pt["k"], p)
+            if w <= 0:
+                return 1e6
+            z = (w - pt["w"]) / w0
+            az = abs(z)
+            s += z * z if az < 1.5 else 1.5 * (2 * az - 1.5)
+        return s / len(pts)
+
+    step, best_l = 1.0, loss(best)
+    for _ in range(70):
+        for key in ("a", "b", "rho", "m", "sigma"):
+            for direction in (1, -1):
+                trial = dict(best)
+                trial[key] = best[key] + direction * step * scale[key]
+                if key == "rho":
+                    trial["rho"] = clamp(trial["rho"], -0.95, 0.95)
+                if key == "a":
+                    trial["a"] = max(1e-8, trial["a"])
+                if key == "b":
+                    trial["b"] = clamp(trial["b"], 1e-8, 2)
+                if key == "sigma":
+                    trial["sigma"] = clamp(trial["sigma"], 0.02, 1.2)
+                if key == "m":
+                    trial["m"] = clamp(trial["m"], -0.4, 0.4)
+                val = loss(trial)
+                if val < best_l:
+                    best, best_l = trial, val
+        step *= 0.86
+    raw = sum((svi_w(pt["k"], best) - pt["w"]) ** 2 for pt in pts)
+    return best, math.sqrt(raw / len(pts))
+
+
+def et_parts(now: datetime):
+    local = now.astimezone(ET)
+    mins = local.hour * 60 + local.minute
+    open_ = local.weekday() < 5 and 9 * 60 + 30 <= mins < 16 * 60
+    to_close = (16 * 60 - mins) if open_ else 0
+    return open_, to_close, local.strftime("%Y-%m-%d")
+
+
+def ret(closes, n):
+    if len(closes) <= n:
+        return 0.0
+    prev = closes[-1 - n]
+    return closes[-1] / prev - 1 if prev > 0 else 0.0
+
+
+def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift, legs, debit, take_profit, n):
+    h = max(horizon_min, 1) / YEAR_MIN
+    remain = max(t_exp - h, 1 / YEAR_MIN)
+    path_sig = max(path_sig, 0.04)
+    pnl = 0.0
+    hits = 0
+    for _ in range(n):
+        z = gauss(rng) + drift
+        st = spot * math.exp(-0.5 * path_sig * path_sig * h + path_sig * math.sqrt(h) * z)
+        spike = rng.random() < spike_p
+        value = 0.0
+        for leg in legs:
+            base = max(leg["iv"], 0.04)
+            sig = base * (spike_mult if spike else 1)
+            anchor = bs_price(spot, leg["strike"], t_exp, base, leg["right"])
+            nxt = bs_price(st, leg["strike"], remain, sig, leg["right"])
+            theo = (leg["mid"] * nxt) / anchor if anchor > 0.02 else nxt
+            value += leg["qty"] * max(0.0, theo - leg["half"])
+        if value >= take_profit:
+            hits += 1
+        pnl += min(value, take_profit) - debit
+    mean = pnl / n
+    return (mean / debit if debit > 0 else 0.0), hits / n
+
+
+def move_needed(gain, abs_delta, gamma, spot):
+    if gain <= 0:
+        return 0.0
+    quad = 0.5 * gamma * spot * spot
+    lin = abs_delta * spot
+    if quad < 1e-6:
+        return gain / lin if lin > 1 else 9.0
+    return (-lin + math.sqrt(lin * lin + 4 * quad * gain)) / (2 * quad)
+
+
+def target_inside(debit, abs_delta, gamma, spot, band):
+    room = abs_delta * spot * band + 0.5 * gamma * spot * spot * band * band
+    if not (room > debit * 0.05):
+        return None
+    want = debit * (0.42 if debit < 0.45 else 0.26 if debit < 1.3 else 0.16)
+    gain = min(max(want, debit * 0.05), room)
+    tp = round((debit + gain) * 100) / 100
+    need = move_needed(tp - debit, abs_delta, gamma, spot)
+    while need > band and tp >= debit + 0.02:
+        tp = round((tp - 0.01) * 100) / 100
+        need = move_needed(max(tp - debit, 0), abs_delta, gamma, spot)
+    if not (tp > debit) or need > band:
+        return None
+    return tp, need
+
+
+def r2(n):
+    return round(n * 100) / 100
+
+
+def r3(n):
+    return round(n * 1000) / 1000
+
+
+def analyze(tape, weights=None):
+    weights = {**DEFAULT_WEIGHTS, **(weights or {})}
+    spot = tape["spot"]
+    now = datetime.fromisoformat(tape["asOf"].replace("Z", "+00:00"))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    open_, to_close, ymd = et_parts(now)
+    exp = datetime.fromtimestamp(tape["expiration"], tz=timezone.utc)
+    minutes_to_expiry = max(1.0, (exp - now).total_seconds() / 60)
+    t_exp = minutes_to_expiry / YEAR_MIN
+    exp_day = exp.astimezone(ET).strftime("%Y-%m-%d")
+    same_day = exp_day == ymd
+
+    closes = [c for c in tape["closes"] if isinstance(c, (int, float)) and c > 0]
+    last = closes[-1] if closes else spot
+    window = closes[-30:]
+    range30 = (max(window) - min(window)) / last if len(window) > 2 else 0.004
+    realized = (range30 / math.sqrt(30 / YEAR_MIN)) * 0.55 if range30 > 0 else 0.16
+
+    priced = []
+    for c in tape["contracts"]:
+        mid = (c["bid"] + c["ask"]) / 2
+        if mid > 0.02 and 0.02 < c["iv"] < 3 and abs(c["strike"] - spot) / spot < 0.08:
+            priced.append({**c, "mid": mid})
+
+    near = sorted(priced, key=lambda c: abs(c["strike"] - spot))[:6]
+    atm_iv = median([c["iv"] for c in near]) or 0.16
+
+    pts = []
+    for c in priced:
+        wing = c["strike"] >= spot if c["right"] == "call" else c["strike"] <= spot
+        log_k = abs(math.log(c["strike"] / spot))
+        if wing and c["mid"] > 0.08 and log_k < 0.045 and atm_iv * 0.5 < c["iv"] < atm_iv * 2.2:
+            pts.append({"k": math.log(c["strike"] / spot), "w": c["iv"] * c["iv"] * t_exp})
+    params, rmse = fit_svi(pts)
+
+    chain = []
+    for c in priced:
+        delta, gamma, theta = greeks(spot, c["strike"], t_exp, c["iv"], c["right"])
+        fitted_var = max(svi_w(math.log(c["strike"] / spot), params), 1e-8)
+        fitted = math.sqrt(fitted_var / t_exp)
+        chain.append({**c, "delta": delta, "gamma": gamma, "thetaPerMin": theta, "fittedIv": fitted, "residual": c["iv"] - fitted})
+
+    calls = [c for c in chain if c["right"] == "call"]
+    puts = [c for c in chain if c["right"] == "put"]
+    otm_call = median([c["iv"] for c in calls if c["strike"] > spot * 1.004])
+    otm_put = median([c["iv"] for c in puts if c["strike"] < spot * 0.996])
+    call_vol = sum(c["volume"] for c in calls)
+    put_vol = sum(c["volume"] for c in puts)
+    ret5, ret15, ret30 = ret(closes, 5), ret(closes, 15), ret(closes, 30)
+    direction = clamp(ret5 * 80 + ret15 * 120 + ret30 * 60, -3, 3)
+    forecast = atm_iv * 0.4 + realized * 0.6 if realized > atm_iv else atm_iv
+
+    features = {
+        "spot": spot,
+        "atmIv": atm_iv,
+        "expectedMove15": forecast * math.sqrt(15 / YEAR_MIN),
+        "expectedMove30": forecast * math.sqrt(30 / YEAR_MIN),
+        "expectedMove60": forecast * math.sqrt(60 / YEAR_MIN),
+        "ret5": ret5,
+        "ret15": ret15,
+        "ret30": ret30,
+        "range30": range30,
+        "realizedAnn": realized,
+        "forecastVol": forecast,
+        "ivRvGap": realized - atm_iv,
+        "direction": direction,
+        "ivSkew": (otm_put or atm_iv) - (otm_call or atm_iv),
+        "pcVolume": (call_vol / put_vol) if put_vol else 1,
+        "minutesToExpiry": minutes_to_expiry,
+        "minutesToClose": to_close,
+        "sameDay": same_day,
+        "marketOpen": open_,
+        "expiryLabel": exp_day,
+        "asOf": tape["asOf"],
+        "sviError": rmse,
+    }
+
+    hold_cap = max(8, min(to_close or 30, 60)) if same_day else 60
+    rich = max(forecast - atm_iv, 0)
+    cheapness = clamp(rich / max(atm_iv, 0.08), 0, 1)
+    spike_mult = 1.12 + 0.18 * cheapness
+    rng = random.Random((round(spot * 100) * 131 + tape["expiration"] // 60) & 0xFFFFFFFF)
+
+    def band_for(mins):
+        forecast_move = forecast * math.sqrt(max(mins, 1) / YEAR_MIN)
+        return min(forecast_move, max(range30, 0.0006))
+
+    def quote(c):
+        bid = c["bid"] if c["bid"] > 0 else c["mid"]
+        ask = c["ask"] if c["ask"] > bid else c["mid"]
+        half = max(ask - bid, 0) / 2
+        wide = c["mid"] > 0 and (ask - bid) > c["mid"] * 0.4
+        return bid, ask, half, wide
+
+    singles, bench = [], []
+    pool = [c for c in chain if 0.06 <= c["mid"] <= 4 and 0.03 <= abs(c["delta"]) <= 0.62]
+    pool.sort(key=lambda c: abs(abs(c["delta"]) - 0.22))
+    for c in pool[:40]:
+        _, ask, half, wide = quote(c)
+        if wide or ask < 0.08 or ask > 3.4:
+            continue
+        align = direction if c["right"] == "call" else -direction
+        horizons = []
+        for mins in (10, 15, 25, 40, 60):
+            m = min(mins, hold_cap)
+            if m >= 8 and m not in horizons:
+                horizons.append(m)
+        picked = None
+        for duration in horizons:
+            band = band_for(duration)
+            sized = target_inside(ask, abs(c["delta"]), c["gamma"], spot, band)
+            if not sized:
+                continue
+            tp, need = sized
+            theta_drag = abs(c["thetaPerMin"]) * duration
+            ev, prob = mc_book(
+                rng, spot, t_exp, duration, forecast, 0.05 * cheapness, spike_mult,
+                clamp(align, -1.2, 1.2) * 0.22,
+                [{"right": c["right"], "strike": c["strike"], "qty": 1, "iv": c["iv"], "mid": c["mid"], "half": half}],
+                ask, tp, 80,
+            )
+            if picked is None or ev > picked["ev"]:
+                picked = {"duration": duration, "band": band, "tp": tp, "need": need, "ev": ev, "prob": prob, "theta": theta_drag}
+        if not picked:
+            continue
+        g_per = c["gamma"] / ask
+        score = (
+            g_per * weights["gammaPerDollar"]
+            - c["residual"] * weights["residual"]
+            + picked["ev"] * weights["expectedReturn"]
+            + max(align, 0) * weights["direction"]
+            + max(features["ivRvGap"], 0) * weights["ivRv"]
+        )
+        idea = {
+            "id": f"{c['right']}-{c['strike']}",
+            "kind": "single",
+            "label": f"{c['strike']:g} {'Call' if c['right'] == 'call' else 'Put'}",
+            "legs": [{"right": c["right"], "strike": c["strike"], "qty": 1, "mid": c["mid"], "delta": c["delta"]}],
+            "debit": r2(ask),
+            "takeProfit": picked["tp"],
+            "expectedReturn": r3(picked["ev"]),
+            "estProb": r3(picked["prob"]),
+            "durationMin": picked["duration"],
+            "requiredMove": picked["need"],
+            "band": picked["band"],
+            "score": score,
+            "netDelta": r3(c["delta"]),
+            "residual": c["residual"],
+            "thesis": (
+                f"residual {c['residual'] * 100:.1f} vol pts vs the fit · "
+                f"path {forecast * 100:.0f}% vs mark {c['iv'] * 100:.0f}% · "
+                f"pay the ask ${ask:.2f}, target needs {picked['need'] * 100:.2f}% inside a {picked['band'] * 100:.2f}% band · "
+                f"reprice already includes ~${picked['theta']:.2f} of decay"
+            ),
+            "snap": {
+                "residual": r3(c["residual"]),
+                "ivRvGap": r3(features["ivRvGap"]),
+                "directionAlign": r3(align),
+                "gammaPerDollar": r3(g_per),
+                "expectedReturn": r3(picked["ev"]),
+                "range30": r3(range30),
+                "atmIv": r3(atm_iv),
+                "skew": r3(features["ivSkew"]),
+                "pcVolume": r3(features["pcVolume"]),
+                "moneyness": r3(abs(c["strike"] - spot) / spot),
+            },
+        }
+        (singles if picked["ev"] >= weights["minExpectedReturn"] else bench).append(idea)
+
+    combos = []
+    cands_c = sorted([c for c in calls if 0.1 <= c["mid"] <= 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
+    cands_p = sorted([c for c in puts if 0.1 <= c["mid"] <= 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
+    for call in cands_c:
+        for put in cands_p:
+            if abs(call["strike"] - put["strike"]) > spot * 0.03:
+                continue
+            for cq in (1, 2):
+                for pq in (1, 2):
+                    net_delta = cq * call["delta"] + pq * put["delta"]
+                    if abs(net_delta) > 0.12:
+                        continue
+                    _, ask_c, half_c, wide_c = quote(call)
+                    _, ask_p, half_p, wide_p = quote(put)
+                    if wide_c or wide_p:
+                        continue
+                    debit = cq * ask_c + pq * ask_p
+                    if debit < 0.3 or debit > 4.5:
+                        continue
+                    duration = min(20, hold_cap)
+                    band = band_for(duration)
+                    gamma = cq * call["gamma"] + pq * put["gamma"]
+                    sized = target_inside(debit, abs(net_delta), gamma, spot, band)
+                    if not sized:
+                        continue
+                    tp, need = sized
+                    theta_drag = (abs(call["thetaPerMin"]) * cq + abs(put["thetaPerMin"]) * pq) * duration
+                    ev, prob = mc_book(
+                        rng, spot, t_exp, duration, forecast, 0.22 * cheapness, spike_mult, 0,
+                        [
+                            {"right": "call", "strike": call["strike"], "qty": cq, "iv": call["iv"], "mid": call["mid"], "half": half_c},
+                            {"right": "put", "strike": put["strike"], "qty": pq, "iv": put["iv"], "mid": put["mid"], "half": half_p},
+                        ],
+                        debit, tp, 60,
+                    )
+                    structure = "straddle" if abs(call["strike"] - put["strike"]) < spot * 0.004 else "strangle"
+                    residual = (call["residual"] + put["residual"]) / 2
+                    idea = {
+                        "id": f"{structure}-{call['strike']}c{cq}-{put['strike']}p{pq}",
+                        "kind": structure,
+                        "label": f"{call['strike']:g}C ×{cq} / {put['strike']:g}P ×{pq}",
+                        "legs": [
+                            {"right": "call", "strike": call["strike"], "qty": cq, "mid": call["mid"], "delta": call["delta"]},
+                            {"right": "put", "strike": put["strike"], "qty": pq, "mid": put["mid"], "delta": put["delta"]},
+                        ],
+                        "debit": r2(debit),
+                        "takeProfit": tp,
+                        "expectedReturn": r3(ev),
+                        "estProb": r3(prob),
+                        "durationMin": duration,
+                        "requiredMove": need,
+                        "band": band,
+                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 - abs(net_delta) * 8,
+                        "netDelta": r3(net_delta),
+                        "residual": residual,
+                        "thesis": (
+                            f"Long-only {structure}, net delta {net_delta:.2f}. "
+                            f"Path {forecast * 100:.0f}% against marks {call['iv'] * 100:.0f}% / {put['iv'] * 100:.0f}%. "
+                            f"Needs {need * 100:.2f}% inside {band * 100:.2f}%. Decay in the reprice ~${theta_drag:.2f}."
+                        ),
+                        "snap": {
+                            "residual": r3(residual),
+                            "ivRvGap": r3(features["ivRvGap"]),
+                            "directionAlign": 0,
+                            "gammaPerDollar": r3(gamma / debit),
+                            "expectedReturn": r3(ev),
+                            "range30": r3(range30),
+                            "atmIv": r3(atm_iv),
+                            "skew": r3(features["ivSkew"]),
+                            "pcVolume": r3(features["pcVolume"]),
+                            "moneyness": r3(abs(call["strike"] - spot) / spot),
+                            "netDelta": r3(net_delta),
+                        },
+                    }
+                    (combos if ev >= weights["minExpectedReturn"] else bench).append(idea)
+    combos.sort(key=lambda i: i["score"], reverse=True)
+
+    seen, ideas = set(), []
+    for idea in singles:
+        if idea["label"] in seen:
+            continue
+        seen.add(idea["label"])
+        ideas.append(idea)
+        if len(ideas) == 8:
+            break
+
+    used, kept = set(), []
+    for row in combos:
+        key = "|".join(f"{leg['right']}{leg['strike']}" for leg in row["legs"])
+        if key in used:
+            continue
+        used.add(key)
+        kept.append(row)
+        if len(kept) == 4:
+            break
+
+    taken = {i["id"] for i in ideas + kept}
+    watch_src = [i for i in bench if i["id"] not in taken]
+    watch_src.sort(key=lambda i: i["expectedReturn"], reverse=True)
+    watch, labels = [], set()
+    for row in watch_src:
+        if row["label"] in labels:
+            continue
+        labels.add(row["label"])
+        watch.append(row)
+        if len(watch) == 4:
+            break
+
+    chain_view = [c for c in chain if abs(c["strike"] - spot) / spot < 0.035]
+    chain_view.sort(key=lambda c: (c["strike"], 0 if c["right"] == "call" else 1))
+    slim = [{k: c[k] for k in ("strike", "right", "mid", "iv", "fittedIv", "residual", "delta", "gamma", "volume", "openInterest")} for c in chain_view]
+
+    return {
+        "features": features,
+        "chain": slim,
+        "ideas": ideas,
+        "combos": kept,
+        "watch": watch,
+        "hurdle": weights["minExpectedReturn"],
+        "closes": closes[-120:],
+    }
+
+
+def _opener():
+    jar = CookieJar()
+    return urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+
+
+def _get(opener, url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0", "Accept": "application/json,text/plain,*/*"})
+    with opener.open(req, timeout=20) as res:
+        return res.read()
+
+
+def load_tape():
+    opener = _opener()
     try:
-        conn = sqlite3.connect(DB_PATH)
-        c = conn.cursor()
-        c.execute("""CREATE TABLE IF NOT EXISTS opportunities (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            ts TEXT, symbol TEXT, side TEXT, strike REAL, mid REAL,
-            score REAL, take_profit REAL, est_prob REAL, expected_return REAL,
-            features TEXT, status TEXT DEFAULT 'open',
-            realized_return REAL DEFAULT NULL, outcome TEXT DEFAULT NULL
-        )""")
-        c.execute("""CREATE TABLE IF NOT EXISTS weights (key TEXT PRIMARY KEY, value REAL)""")
-        conn.commit()
-        conn.close()
-    except Exception as e:
-        print(f"DB init warning: {e}")
+        _get(opener, "https://fc.yahoo.com")
+    except Exception:
+        pass
+    crumb = _get(opener, "https://query1.finance.yahoo.com/v1/test/getcrumb").decode().strip()
+    if not crumb or crumb.startswith("<") or crumb.startswith("{"):
+        raise RuntimeError("Yahoo refused a session crumb")
+    chart = json.loads(_get(opener, "https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1m&range=1d&includePrePost=false"))
+    result = chart["chart"]["result"][0]
+    closes = [c for c in result["indicators"]["quote"][0]["close"] if isinstance(c, (int, float)) and c > 0]
+    spot = result["meta"].get("regularMarketPrice") or closes[-1]
+    opt = json.loads(_get(opener, "https://query1.finance.yahoo.com/v7/finance/options/SPY?crumb=" + urllib.parse.quote(crumb)))
+    chain = opt["optionChain"]["result"][0]
+    front = chain["options"][0]
+    contracts = []
+    for side in ("calls", "puts"):
+        for row in front.get(side) or []:
+            bid = float(row.get("bid") or 0)
+            ask = float(row.get("ask") or 0)
+            last = float(row.get("lastPrice") or 0)
+            mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last
+            if mid <= 0:
+                continue
+            contracts.append({
+                "strike": float(row["strike"]),
+                "right": "call" if side == "calls" else "put",
+                "bid": bid or mid,
+                "ask": ask or mid,
+                "iv": float(row.get("impliedVolatility") or 0),
+                "volume": float(row.get("volume") or 0),
+                "openInterest": float(row.get("openInterest") or 0),
+            })
+    return {
+        "spot": float(spot),
+        "closes": closes,
+        "expiration": int(front.get("expirationDate") or chain["expirationDates"][0]),
+        "contracts": contracts,
+        "asOf": datetime.now(timezone.utc).isoformat(),
+    }
 
-init_db()
 
-HTML_PAGE = """
-<!DOCTYPE html>
-<html>
-<head>
-    <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>0DTE Scanner</title>
-    <style>
-        body { font-family: system-ui, sans-serif; background: #05070d; color: #f1f5f9; margin: 0; padding: 16px; }
-        h1 { font-size: 1.5rem; }
-        .card { background: #0f1420; border-radius: 14px; padding: 16px; margin: 12px 0; border: 1px solid #1e2636; }
-        .ok { color: #22c55e; }
-    </style>
-</head>
-<body>
-    <h1>0DTE Scanner</h1>
-    <div class="card">
-        <div class="ok">Service is running</div>
-        <div id="status">Loading...</div>
-    </div>
-    <script>
-        fetch("/health").then(r => r.json()).then(d => {
-            document.getElementById("status").textContent = "Health: " + d.status;
-        }).catch(() => {
-            document.getElementById("status").textContent = "Health check failed";
-        });
-    </script>
-</body>
-</html>
-"""
+import urllib.parse  # noqa: E402  — used by load_tape
+
+
+def scan_payload():
+    now = time.time()
+    if _CACHE["payload"] and now - _CACHE["at"] < 45:
+        return _CACHE["payload"]
+    tape = load_tape()
+    payload = analyze(tape)
+    payload["source"] = "yahoo-spy"
+    payload["contractCount"] = len(tape["contracts"])
+    _CACHE["at"] = now
+    _CACHE["payload"] = payload
+    return payload
+
+
+@app.get("/health")
+def health():
+    return {"status": "ok", "service": "spy-front-expiry-desk"}
+
+
+@app.get("/api/scan")
+def api_scan():
+    try:
+        return scan_payload()
+    except Exception as exc:  # noqa: BLE001 — surface the fetch failure to the desk
+        return JSONResponse({"error": str(exc)}, status_code=502)
+
 
 @app.get("/", response_class=HTMLResponse)
 def root():
     return HTML_PAGE
 
-@app.get("/health")
-def health():
-    return {"status": "ok", "db": str(DB_PATH.exists())}
 
-@app.get("/auto-scan")
-def auto_scan():
-    return {"status": "minimal", "message": "Full scan not yet enabled in this version"}
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>SPY front-expiry desk</title>
+<link rel="preconnect" href="https://fonts.googleapis.com" />
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
+<style>
+  :root { --bg:#101210; --surface:#181b18; --raised:#22261f; --fg:#efe8d8; --muted:#9a9284; --line:#2e332c; --accent:#e2a322; --call:#3f9d6e; --put:#d15a4a; --ink:#101210; }
+  * { box-sizing: border-box; }
+  body { margin:0; background:var(--bg); color:var(--fg); font-family:"IBM Plex Sans",system-ui,sans-serif; }
+  button { font:inherit; cursor:pointer; }
+  header, nav, section { padding:16px; }
+  header { border-bottom:1px solid var(--line); }
+  .kicker { font-family:"IBM Plex Mono",monospace; letter-spacing:.16em; color:var(--accent); font-size:12px; margin:0; }
+  h1 { font-size:26px; margin:4px 0; }
+  .lede { color:var(--muted); max-width:40rem; font-size:14px; }
+  .row { display:flex; flex-wrap:wrap; gap:8px; align-items:center; }
+  .between { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:flex-end; }
+  button.ghost, button.solid { border-radius:14px; padding:12px 16px; }
+  button.ghost { background:var(--surface); color:var(--fg); border:1px solid var(--line); }
+  button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
+  button.solid:disabled { opacity:.5; }
+  .stats { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:14px; }
+  @media (min-width:720px) { .stats { grid-template-columns:repeat(5,1fr); } header, nav, section { padding:16px 24px; } }
+  .stat, .card, .empty { background:var(--surface); border:1px solid var(--line); border-radius:14px; }
+  .stat { padding:8px 12px; }
+  .stat b { display:block; font-family:"IBM Plex Mono",monospace; font-weight:500; }
+  .stat span, .muted, .note { color:var(--muted); }
+  .note { font-family:"IBM Plex Mono",monospace; font-size:12px; }
+  nav { display:flex; gap:8px; overflow:auto; border-bottom:1px solid var(--line); }
+  nav button { border:0; border-radius:14px; padding:8px 14px; background:var(--surface); color:var(--muted); white-space:nowrap; }
+  nav button.on { background:var(--accent); color:var(--ink); }
+  .layout { display:grid; gap:14px; }
+  @media (min-width:960px) { .layout { grid-template-columns:1fr 280px; } .split { grid-template-columns:1fr 1fr; } }
+  .card, .empty { padding:14px; }
+  .empty { font-size:14px; color:var(--muted); }
+  .idea { display:flex; overflow:hidden; padding:0; }
+  .idea .bar { width:4px; }
+  .idea .body { padding:14px; width:100%; }
+  .idea h3 { margin:0; font-size:18px; }
+  .call { color:var(--call); } .put { color:var(--put); }
+  .rail { position:relative; height:64px; margin-top:8px; }
+  .band { position:absolute; top:28px; height:8px; background:var(--raised); border-radius:99px; }
+  .spotline { position:absolute; top:16px; width:1px; height:32px; background:var(--fg); }
+  .dot { position:absolute; top:24px; width:12px; height:12px; border-radius:99px; transform:translateX(-50%); }
+  table { width:100%; border-collapse:collapse; font-size:13px; min-width:640px; }
+  th, td { text-align:left; padding:8px 10px; }
+  th { color:var(--muted); font-weight:500; background:var(--raised); }
+  tr + tr td { border-top:1px solid var(--line); }
+  .scroll { overflow:auto; border:1px solid var(--line); border-radius:14px; }
+  input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
+  svg { width:100%; height:200px; display:block; }
+  h2 { font-size:14px; margin:8px 0; }
+</style>
+</head>
+<body>
+<header>
+  <div class="between">
+    <div>
+      <p class="kicker">RAIL</p>
+      <h1>SPY front-expiry desk</h1>
+      <p class="lede">Long premium only. A name is a trade only when the path still has positive expectancy after the spread and the time left, and the take-profit fits inside the forecast band.</p>
+    </div>
+    <div class="row">
+      <button class="ghost" id="sound">Sound on</button>
+      <button class="solid" id="scan">Scan now</button>
+    </div>
+  </div>
+  <div class="stats" id="stats"></div>
+  <p class="note" id="note">Waiting on the chain</p>
+</header>
+<nav id="tabs"></nav>
+<section id="view"></section>
+<script>
+const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learning"],["report","Report"]];
+const KEY = "rail-book-v1";
+const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, minExpectedReturn:0.04};
+let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false;
+let book = loadBook();
+const $ = (id) => document.getElementById(id);
 
-if __name__ == "__main__":
-    import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+function loadBook(){
+  try {
+    const p = JSON.parse(localStorage.getItem(KEY) || "");
+    return { rows: Array.isArray(p.rows) ? p.rows : [], weights: {...WEIGHTS0, ...(p.weights||{})}, notes: p.notes || [] };
+  } catch { return { rows: [], weights: {...WEIGHTS0}, notes: [] }; }
+}
+function save(){ localStorage.setItem(KEY, JSON.stringify(book)); }
+function pct(n,d=2){ return (n*100).toFixed(d) + "%"; }
+function money(n){ const s = n<0?"-":""; return s + "$" + Math.abs(n).toFixed(2); }
+function dollars(debit, realized){ return realized * debit * 100; }
+
+function chime(){
+  const Ctx = window.AudioContext || window.webkitAudioContext;
+  if (!Ctx) return;
+  const ctx = new Ctx();
+  const now = ctx.currentTime;
+  [[0,660],[0.12,880]].forEach(([t,f]) => {
+    const o = ctx.createOscillator(), g = ctx.createGain();
+    o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+    g.gain.setValueAtTime(0.0001, now+t);
+    g.gain.exponentialRampToValueAtTime(0.08, now+t+0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now+t+0.22);
+    o.start(now+t); o.stop(now+t+0.24);
+  });
+  setTimeout(() => ctx.close(), 800);
+}
+
+function ingest(ideas){
+  const now = Date.now();
+  ideas.forEach(idea => {
+    if (book.rows.some(r => r.label === idea.label && now - new Date(r.ts).getTime() < 20*60*1000)) return;
+    book.rows.unshift({
+      id: idea.id + "-" + now, ts: new Date().toISOString(), label: idea.label, kind: idea.kind,
+      debit: idea.debit, takeProfit: idea.takeProfit, durationMin: idea.durationMin,
+      expectedReturn: idea.expectedReturn, snap: idea.snap, status: "open",
+      exitDebit: null, realizedReturn: null, closedTs: null
+    });
+  });
+  book.rows = book.rows.slice(0, 400);
+  save();
+}
+
+async function run(){
+  busy = true; paint();
+  try {
+    const res = await fetch("/api/scan");
+    const data = await res.json();
+    if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
+    const ids = [...data.ideas, ...data.combos].map(i => i.id);
+    const fresh = ids.filter(id => !seen.has(id));
+    if (seen.size && fresh.length && data.features.marketOpen && soundOn && armed) chime();
+    seen = new Set(ids);
+    if (data.features.marketOpen) ingest([...data.ideas, ...data.combos]);
+    scan = data;
+  } catch (err) {
+    scan = scan || null;
+    $("note").textContent = err.message || "Scan failed";
+  } finally { busy = false; paint(); }
+}
+
+function paint(){
+  const f = scan && scan.features;
+  $("scan").textContent = busy ? "Reading chain…" : "Scan now";
+  $("scan").disabled = busy;
+  $("sound").textContent = "Sound " + (soundOn ? "on" : "off");
+  $("tabs").innerHTML = TABS.map(([id,label]) => `<button class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
+  $("stats").innerHTML = f ? [
+    ["Spot", f.spot.toFixed(2)], ["Expiry", f.sameDay ? "0DTE" : f.expiryLabel],
+    ["Session", f.marketOpen ? "Open" : "Closed"], ["ATM IV", pct(f.atmIv,1)],
+    ["Forecast", pct(f.forecastVol,1)], ["30m band", pct(f.expectedMove30)],
+    ["30m range", pct(f.range30)], ["IV vs realized", pct(f.ivRvGap,1)], ["Direction", f.direction.toFixed(2)]
+  ].map(([k,v]) => `<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("") : "";
+  if (f) {
+    const when = new Date(f.asOf).toLocaleTimeString();
+    $("note").textContent = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
+  }
+  const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
+  $("view").innerHTML = scan ? view() : `<p class="empty">No chain yet.</p>`;
+  bind();
+}
+
+function card(idea, muted){
+  const right = idea.legs[0] && idea.legs[0].right;
+  const tone = muted ? "var(--line)" : idea.kind==="single" && right==="put" ? "var(--put)" : idea.kind==="single" ? "var(--call)" : "var(--accent)";
+  return `<article class="card idea" style="opacity:${muted?0.8:1}">
+    <div class="bar" style="background:${tone}"></div>
+    <div class="body">
+      <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
+      <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · ${idea.durationMin} min · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
+      <p class="muted" style="font-size:14px">${idea.thesis}</p>
+      <p class="note">$ per contract if target hits ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
+    </div></article>`;
+}
+
+function rail(){
+  const f = scan.features, ideas = [...scan.ideas, ...scan.combos, ...scan.watch];
+  const band = f.expectedMove30;
+  const pad = Math.max(f.spot * Math.max(band*3, 0.012), 1);
+  const lo = f.spot - pad, hi = f.spot + pad;
+  const x = (s) => ((s-lo)/(hi-lo))*100;
+  const dots = ideas.flatMap(idea => idea.legs.map(leg =>
+    `<div class="dot" style="left:${x(leg.strike)}%;background:${leg.right==="call"?"var(--call)":"var(--put)"}" title="${idea.label}"></div>`
+  )).join("");
+  return `<div class="card"><div class="between note"><span>${lo.toFixed(1)}</span><span>Spot ${f.spot.toFixed(2)} · band ${pct(band)}</span><span>${hi.toFixed(1)}</span></div>
+    <div class="rail"><div class="band" style="left:${x(f.spot*(1-band))}%;width:${x(f.spot*(1+band))-x(f.spot*(1-band))}%"></div>
+    <div class="spotline" style="left:${x(f.spot)}%"></div>${dots}</div></div>`;
+}
+
+function trades(){
+  const f = scan.features, live = scan.ideas.length + scan.combos.length, best = scan.watch[0];
+  const hours = f.minutesToExpiry/60;
+  let empty = "";
+  if (!live) {
+    empty = `<p class="empty">${f.sameDay
+      ? `Same-day expiry, and nothing cleared ${pct(scan.hurdle,0)} after you pay the ask and the path is marked at the contract’s own IV.`
+      : `Front expiry is ${f.expiryLabel}, about ${hours.toFixed(0)}h out — not a same-day 0DTE. Gamma on that tenor does not pay a short scalp unless forecast vol is rich versus the mark.`}
+      ${best ? ` Closest that still fits the band: ${best.label} at ${pct(best.expectedReturn,1)}, under the ${pct(scan.hurdle,0)} hurdle.` : " Nothing even fit a target inside the forecast band."}</p>`;
+  }
+  return `<div class="layout"><div style="display:grid;gap:12px">
+    ${rail()}${empty}
+    ${scan.ideas.map(i => card(i,false)).join("")}
+    ${scan.combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
+    ${scan.combos.map(i => card(i,false)).join("")}
+    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">Target fits the band. Expectancy does not clear ${pct(scan.hurdle,0)} after the spread, so these are not trades and they are not journaled.</p>` : ""}
+    ${scan.watch.map(i => card(i,true)).join("")}
+  </div><aside class="card"><h2>Why these numbers</h2>
+    <ul class="muted" style="font-size:14px;padding-left:18px">
+      <li>The path uses forecast vol: ATM IV, blended toward the range-annualized tape when the last 30 minutes were wider than implied.</li>
+      <li>You pay the ask. The exit is haircut by half the spread. Decay is the shorter time left in that reprice.</li>
+      <li>Take-profit is cut until the move it needs sits inside the smaller of the forecast move and the recent range.</li>
+      <li>A vol-pop is only given a chance when forecast vol is already above the mark.</li>
+      <li>Combos are long calls and long puts only, one or two each, net delta inside 0.12. No credit, no spreads.</li>
+    </ul>
+    <p class="note">Surface RMSE ${f.sviError.toFixed(4)} · skew ${pct(f.ivSkew,1)} · call/put volume ${f.pcVolume.toFixed(2)} · forecast ${pct(f.forecastVol,1)}</p>
+  </aside></div>`;
+}
+
+function svgLine(series, color){
+  const ys = series.filter(p => p.y!=null).map(p => p.y);
+  if (ys.length < 2) return "";
+  const min = Math.min(...ys), max = Math.max(...ys), span = max-min || 1;
+  const d = series.filter(p => p.y!=null).map((p,i,arr) => {
+    const x = (i/(arr.length-1))*100, y = 10 + (1-(p.y-min)/span)*80;
+    return (i?"L":"M") + x.toFixed(2) + " " + y.toFixed(2);
+  }).join(" ");
+  return `<path d="${d}" fill="none" stroke="${color}" stroke-width="1.6" vector-effect="non-scaling-stroke"/>`;
+}
+
+function chain(){
+  const by = new Map();
+  scan.chain.forEach(row => {
+    if (Math.abs(row.strike - scan.features.spot)/scan.features.spot > 0.025) return;
+    const cur = by.get(row.strike) || {strike: row.strike};
+    cur[row.right] = row.iv; cur.fit = row.fittedIv; by.set(row.strike, cur);
+  });
+  const smile = [...by.values()].sort((a,b)=>a.strike-b.strike);
+  const smileSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(smile.map(p=>({y:p.call})),"var(--call)")}${svgLine(smile.map(p=>({y:p.put})),"var(--put)")}${svgLine(smile.map(p=>({y:p.fit})),"var(--accent)")}</svg>`;
+  const tape = scan.closes.map(c => ({y:c}));
+  const tapeSvg = `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(tape,"var(--accent)")}</svg>`;
+  const rows = scan.chain.map(r => `<tr><td>${r.strike}</td><td class="${r.right==="call"?"call":"put"}">${r.right}</td><td>${r.mid.toFixed(2)}</td><td>${pct(r.iv,1)}</td><td>${pct(r.fittedIv,1)}</td><td>${(r.residual*100).toFixed(1)}</td><td>${r.delta.toFixed(2)}</td><td>${r.gamma.toFixed(4)}</td><td>${r.volume}</td><td>${r.openInterest}</td></tr>`).join("");
+  return `<div class="layout split">
+    <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
+    <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
+  </div><div class="scroll" style="margin-top:14px"><table><thead><tr>${["Strike","Side","Mid","IV","Fit","Residual","Delta","Gamma","Vol","OI"].map(h=>`<th>${h}</th>`).join("")}</tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+function journal(){
+  const open = book.rows.filter(r => r.status==="open");
+  const closed = book.rows.filter(r => r.status==="closed");
+  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
+    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing journaled yet. Names are recorded only during the cash session.</p>`;
+  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · held plan ${r.durationMin}m</p></article>`).join("");
+  return `<p class="muted">A recommendation is written once, while the session is open. Closing it stores the exit debit you type. Later learning does not change that number.</p>
+    <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
+}
+
+function mean(xs){ return xs.length ? xs.reduce((s,x)=>s+x,0)/xs.length : 0; }
+function pearson(xs, ys){
+  if (xs.length < 5) return null;
+  const mx = mean(xs), my = mean(ys);
+  let num=0, dx=0, dy=0;
+  xs.forEach((x,i) => { const a=x-mx, b=ys[i]-my; num+=a*b; dx+=a*a; dy+=b*b; });
+  const den = Math.sqrt(dx*dy);
+  return den ? num/den : 0;
+}
+function refit(){
+  const closed = book.rows.filter(r => r.status==="closed" && r.realizedReturn!=null);
+  if (closed.length < 5) { book.notes.unshift({ts:new Date().toISOString(), text:`Need 5 closed marks. Have ${closed.length}.`}); save(); paint(); return; }
+  const win = closed.filter(r => r.realizedReturn > 0.08);
+  const lose = closed.filter(r => r.realizedReturn < -0.08);
+  const next = {...book.weights};
+  const nudge = (key, feature, upWhenWin) => {
+    if (key === "minExpectedReturn") return;
+    const edge = mean(win.map(r => r.snap[feature]||0)) - mean(lose.map(r => r.snap[feature]||0));
+    const dir = upWhenWin ? edge : -edge;
+    if (!isFinite(dir) || Math.abs(dir) < 1e-6) return;
+    next[key] = Math.max(2, Math.min(80, next[key] * (dir>0 ? 1.06 : 0.94)));
+  };
+  nudge("residual","residual", false);
+  nudge("ivRv","ivRvGap", true);
+  nudge("direction","directionAlign", true);
+  nudge("gammaPerDollar","gammaPerDollar", true);
+  nudge("expectedReturn","expectedReturn", true);
+  next.minExpectedReturn = win.length < lose.length
+    ? Math.min(0.16, next.minExpectedReturn + 0.008)
+    : Math.max(0.03, next.minExpectedReturn - 0.004);
+  book.weights = next;
+  book.notes.unshift({ts:new Date().toISOString(), text:`Refit on ${closed.length} locked marks (${win.length} winners / ${lose.length} losers). Prior marks were not rewritten.`});
+  book.notes = book.notes.slice(0, 40);
+  save(); paint();
+}
+
+function learning(){
+  const closed = book.rows.filter(r => r.status==="closed");
+  const keys = ["residual","ivRvGap","directionAlign","gammaPerDollar","range30","atmIv","skew","pcVolume","moneyness"];
+  const corr = keys.map(key => ({key, rho: pearson(closed.map(r => (r.snap||{})[key]||0), closed.map(r => r.realizedReturn||0)), n: closed.length}));
+  const weights = Object.entries(book.weights).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
+  const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
+  const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
+  return `<div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit nudges these from the gap between winners and losers. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
+    <div class="card"><h2>What the book actually paid</h2><p class="muted">Pearson of the snapshot frozen at entry versus the locked return. A strong reading is a pathway. It is not used to edit old P&L.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
+}
+
+function report(){
+  const closed = book.rows.filter(r => r.status==="closed" && r.realizedReturn!=null && r.closedTs);
+  const by = new Map();
+  closed.forEach(r => {
+    const date = r.closedTs.slice(0,10);
+    const cur = by.get(date) || {date, pnl:0, n:0, wins:0};
+    cur.pnl += dollars(r.debit, r.realizedReturn); cur.n += 1; if (r.realizedReturn>0) cur.wins += 1;
+    by.set(date, cur);
+  });
+  const days = [...by.values()].sort((a,b)=>a.date.localeCompare(b.date));
+  const sum = list => list.reduce((s,r)=>s+dollars(r.debit, r.realizedReturn), 0);
+  const winRate = list => list.length ? list.filter(r => r.realizedReturn>0).length / list.length : 0;
+  const since = d => { const cut = Date.now()-d*86400000; return closed.filter(r => new Date(r.closedTs).getTime() >= cut); };
+  const tiles = [["Locked P&L", money(sum(closed))],["Win rate", pct(winRate(closed),1)],["7 day", money(sum(since(7)))+" · "+since(7).length],["30 day", money(sum(since(30)))+" · "+since(30).length]];
+  const curve = days.map((d,i) => ({y: days.slice(0,i+1).reduce((s,x)=>s+x.pnl,0)}));
+  const chart = curve.length>1 ? `<svg viewBox="0 0 100 100" preserveAspectRatio="none">${svgLine(curve,"var(--accent)")}</svg>` : `<p class="muted">Equity draws after two locked days.</p>`;
+  const list = days.slice().reverse().map(d => `<article class="card"><div class="between note"><span>${d.date}</span><span class="${d.pnl>=0?"call":"put"}">${money(d.pnl)}</span></div><p class="note">${d.n} marks · ${d.wins} green</p></article>`).join("");
+  return `<div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b>${v}</b></div>`).join("")}</div>
+    <div class="card" style="margin-top:14px"><h2 class="muted">Locked equity, $ per contract</h2>${chart}</div>
+    ${days.length?"":`<p class="empty">No locked results yet. The report only counts marks you close.</p>`}
+    <div style="display:grid;gap:10px;margin-top:12px">${list}</div>`;
+}
+
+function bind(){
+  document.querySelectorAll("[data-tab]").forEach(b => b.onclick = () => { tab = b.dataset.tab; paint(); });
+  document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = (e) => {
+    e.preventDefault();
+    const n = Number(form.querySelector("input").value);
+    if (!isFinite(n) || n < 0) return;
+    book.rows = book.rows.map(row => {
+      if (row.id !== form.dataset.id || row.status === "closed") return row;
+      const realized = row.debit > 0 ? (n - row.debit) / row.debit : 0;
+      return {...row, status:"closed", exitDebit: Math.round(n*100)/100, realizedReturn: Math.round(realized*1000)/1000, closedTs: new Date().toISOString()};
+    });
+    save(); paint();
+  });
+  const refitBtn = $("refit");
+  if (refitBtn) refitBtn.onclick = refit;
+}
+
+$("sound").onclick = () => { soundOn = !soundOn; paint(); };
+$("scan").onclick = () => run();
+document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
+setInterval(() => { if (scan && scan.features && scan.features.marketOpen) run(); }, 60000);
+run();
+</script>
+</body>
+</html>
+"""
