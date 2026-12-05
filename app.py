@@ -1344,7 +1344,7 @@ function chain(){
     cur[r.right] = r;
     book.set(r.strike, cur);
   });
-  const strikes = [...book.values()].sort((a,b) => b.strike - a.strike);
+  const strikes = [...book.values()].sort((a,b) => a.strike - b.strike);
   let atm = strikes.length ? strikes[0].strike : scan.features.spot;
   strikes.forEach(r => { if (Math.abs(r.strike - scan.features.spot) < Math.abs(atm - scan.features.spot)) atm = r.strike; });
   const wing = (r, right) => {
