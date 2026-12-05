@@ -843,7 +843,6 @@ def analyze(tape, weights=None, prior=None):
         "closes": closes[-120:],
         "volumes": volumes[-120:],
         "ofi": ofi,
-        "ivDecay": tape.get("ivDecay"),
         "flow": flow,
         "quotes": [{k: c[k] for k in ("right", "strike", "mid", "iv", "volume", "delta", "gamma", "thetaPerMin")} for c in chain],
     }
@@ -1023,11 +1022,6 @@ def load_tape():
             if not contracts:
                 raise RuntimeError("Empty options chain")
             expiry = int(front.get("expirationDate") or chain["expirationDates"][0])
-            decay = None
-            try:
-                decay = chain_iv_decay(opener, float(spot), expiry)
-            except Exception:
-                decay = None
             return {
                 "spot": float(spot),
                 "closes": closes,
@@ -1035,7 +1029,6 @@ def load_tape():
                 "expiration": expiry,
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
-                "ivDecay": decay,
             }
         except RuntimeError as exc:
             if str(exc) == "429":
@@ -1044,6 +1037,131 @@ def load_tape():
         except Exception as exc:  # noqa: BLE001 — one other host, but never after a rate limit
             last = exc
     raise RuntimeError("429" if last and "429" in str(last) else (str(last) if last else "Yahoo chain failed"))
+
+
+_IV_FILE = Path(__file__).resolve().parent / "data" / "iv_minutes.json"
+_IV_STARTED = False
+
+
+def _read_iv_bars():
+    try:
+        rows = json.loads(_IV_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        return []
+    return rows if isinstance(rows, list) else []
+
+
+def _atm_mark(tape):
+    spot = float(tape["spot"])
+    near = [c for c in tape["contracts"] if abs(c["strike"] - spot) / spot < 0.01 and 0.02 < float(c.get("iv") or 0) < 3]
+    if not near:
+        return None
+    strike = min(near, key=lambda c: abs(c["strike"] - spot))["strike"]
+    call = next((c for c in near if c["right"] == "call" and c["strike"] == strike), None)
+    put = next((c for c in near if c["right"] == "put" and c["strike"] == strike), None)
+    if not call or not put:
+        return None
+    return {"strike": float(strike), "callIv": float(call["iv"]), "putIv": float(put["iv"]), "atmIv": (float(call["iv"]) + float(put["iv"])) / 2}
+
+
+def record_iv_minute(tape):
+    """Store the chain's own ATM implied vol for this minute. No model, no fill."""
+    mark = _atm_mark(tape)
+    if not mark:
+        return
+    now = datetime.fromisoformat(str(tape["asOf"]).replace("Z", "+00:00"))
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    et = now.astimezone(ET)
+    if et.weekday() >= 5:
+        return
+    clock = et.hour * 60 + et.minute
+    if clock < 9 * 60 + 30 or clock >= 16 * 60:
+        return
+    stamp = et.strftime("%Y-%m-%dT%H:%M")
+    bars = _read_iv_bars()
+    if any(row.get("t") == stamp for row in bars):
+        return
+    bars.append({
+        "t": stamp,
+        "day": et.strftime("%Y-%m-%d"),
+        "min": clock - (9 * 60 + 30),
+        "spot": round(float(tape["spot"]), 2),
+        "strike": mark["strike"],
+        "callIv": round(mark["callIv"], 4),
+        "putIv": round(mark["putIv"], 4),
+        "atmIv": round(mark["atmIv"], 4),
+    })
+    _IV_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _IV_FILE.write_text(json.dumps(bars[-5000:]))
+
+
+def iv_session_plot():
+    bars = _read_iv_bars()
+    by_day = {}
+    for row in bars:
+        by_day.setdefault(row["day"], []).append(row)
+    if not by_day:
+        return {
+            "sessionDate": "",
+            "strike": None,
+            "points": [],
+            "reference": [],
+            "refDays": [],
+            "sessions": 0,
+            "count": 0,
+            "note": "No implied vol has been recorded yet. While the cash session is open, each minute stores the chain's own ATM call IV and put IV. The line is those stored marks only.",
+        }
+    days = sorted(by_day)
+    latest = days[-1]
+    points = sorted(by_day[latest], key=lambda row: row["min"])
+    prior = [day for day in days[:-1] if len(by_day[day]) >= 30]
+    ref_days = prior[-3:]
+    reference = []
+    if len(ref_days) >= 3:
+        for minute in range(391):
+            found = []
+            for day in ref_days:
+                hit = next((row["atmIv"] for row in by_day[day] if row["min"] == minute), None)
+                if hit is not None:
+                    found.append(hit)
+            if len(found) == 3:
+                reference.append({"min": minute, "atmIv": round(sum(found) / 3, 4)})
+    if len(ref_days) >= 3:
+        note = "Solid lines are this session's stored call, put, and ATM IV from the chain. Dashed is the average ATM IV of " + ", ".join(ref_days) + ", and only at minutes all three sessions actually recorded."
+    else:
+        note = f"Recorded {len(points)} minute{'s' if len(points) != 1 else ''} on {latest} from the chain's own IV. A 3-session reference is drawn only after three sessions are on file. Sessions stored: {len(days)}."
+    return {
+        "sessionDate": latest,
+        "strike": points[-1]["strike"],
+        "points": [{"min": row["min"], "atmIv": row["atmIv"], "callIv": row["callIv"], "putIv": row["putIv"]} for row in points],
+        "reference": reference,
+        "refDays": ref_days if len(ref_days) >= 3 else [],
+        "sessions": len(days),
+        "count": len(bars),
+        "openIv": points[0]["atmIv"],
+        "lastIv": points[-1]["atmIv"],
+        "note": note,
+    }
+
+
+def _iv_recorder():
+    while True:
+        time.sleep(60)
+        try:
+            if _session_open():
+                scan_payload()
+        except Exception:
+            pass
+
+
+@app.on_event("startup")
+def _start_iv_recorder():
+    global _IV_STARTED
+    if _IV_STARTED:
+        return
+    _IV_STARTED = True
+    threading.Thread(target=_iv_recorder, daemon=True, name="iv-minutes").start()
 
 
 def scan_payload():
@@ -1080,6 +1198,7 @@ def scan_payload():
         payload["contractCount"] = len(tape["contracts"])
         payload["notice"] = ""
         payload["live"] = True
+        record_iv_minute(tape)
         _remember(payload)
         _COOL["until"] = 0.0
         return payload
@@ -1093,7 +1212,11 @@ def health():
 @app.get("/api/scan")
 def api_scan():
     try:
-        return scan_payload()
+        payload = scan_payload()
+        if isinstance(payload, dict) and "error" not in payload:
+            payload["ivTape"] = iv_session_plot()
+            payload.pop("ivDecay", None)
+        return payload
     except Exception as exc:  # noqa: BLE001 — surface the fetch failure to the desk
         msg = str(exc)
         if "429" in msg or "rate-limit" in msg.lower():
@@ -1445,44 +1568,43 @@ function tapeChart(closes, volumes){
 }
 
 function decayChart(d){
-  if (!d || !Array.isArray(d.session)) return "";
-  const ys = [...d.session, ...(d.reference||[])].filter(v => typeof v === "number");
-  if (ys.length < 2) return "";
-  const min = Math.min(0, ...ys), max = Math.max(0, ...ys);
+  const empty = !d || !Array.isArray(d.points) || d.points.length === 0;
+  if (empty) {
+    return `<div class="card" style="margin-top:14px"><h2>IV through the session</h2><p class="muted">${(d && d.note) || "No implied vol has been recorded yet. While the cash session is open, each minute stores the chain's own ATM call IV and put IV. The line is those stored marks only."}</p></div>`;
+  }
+  const ys = d.points.flatMap(p => [p.atmIv, p.callIv, p.putIv]).concat((d.reference||[]).map(p => p.atmIv)).filter(v => typeof v === "number");
+  const min = Math.min(...ys), max = Math.max(...ys);
   const pad = Math.max((max-min)*0.18, 0.004);
   const lo = min-pad, hi = max+pad, span = hi-lo || 1;
-  const W = 340, H = 168, L = 40, R = 8, T = 14, B = 20;
-  const X = i => L + (i/77)*(W-L-R);
+  const W = 340, H = 176, L = 42, R = 8, T = 12, B = 20;
+  const X = m => L + (m/390)*(W-L-R);
   const Y = v => T + (1-(v-lo)/span)*(H-T-B);
-  const path = arr => {
-    let out = "", pen = false;
-    (arr||[]).forEach((v,i) => {
-      if (typeof v !== "number") { pen = false; return; }
-      out += (pen?"L":"M") + X(i).toFixed(1) + " " + Y(v).toFixed(1);
-      pen = true;
+  const path = (rows, key) => {
+    let out = "", pen = false, prev = null;
+    rows.forEach(p => {
+      const v = p[key];
+      if (typeof v !== "number" || (prev!=null && p.min - prev > 2)) pen = false;
+      if (typeof v !== "number") { prev = p.min; return; }
+      out += (pen?"L":"M") + X(p.min).toFixed(1) + " " + Y(v).toFixed(1);
+      pen = true; prev = p.min;
     });
     return out;
   };
-  const ticks = [max, 0, min].filter((v,i,a) => a.indexOf(v)===i);
-  let grid = "";
-  ticks.forEach(v => {
-    const y = Y(v);
-    grid += `<line x1="${L}" x2="${W-R}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}" stroke="${v===0?"var(--muted)":"var(--line)"}" stroke-dasharray="${v===0?"2 3":""}"/>`;
-    grid += `<text x="${L-4}" y="${(y+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(1)}</text>`;
+  const ticks = [max, (max+min)/2, min];
+  let grid = ticks.map(v => `<line x1="${L}" x2="${W-R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="var(--line)"/><text x="${L-4}" y="${(Y(v)+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(1)}</text>`).join("");
+  [["9:30",0],["12:00",150],["4:00",390]].forEach(([label, m], n) => {
+    grid += `<text x="${X(m).toFixed(1)}" y="${H-4}" text-anchor="${n===2?"end":n===0?"start":"middle"}" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${label}</text>`;
   });
-  [0, 30, 77].forEach((i, n) => {
-    const label = ["9:30","12:00","4:00"][n];
-    grid += `<text x="${X(i).toFixed(1)}" y="${H-4}" text-anchor="${n===2?"end":n===0?"start":"middle"}" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${label}</text>`;
-  });
-  const chg = (d.change*100).toFixed(1);
-  const ref = d.refChange==null ? "n/a" : (d.refChange*100).toFixed(1);
-  return `<div class="card" style="margin-top:14px"><h2>IV decay · ${d.strike} strike</h2>
-    <p class="note">${d.sessionDate} ${(d.openIv*100).toFixed(1)}% → ${(d.lastIv*100).toFixed(1)}% (${chg} vol pts). Prior ${d.refDates.length} sessions averaged ${ref}.</p>
+  const open = (d.openIv*100).toFixed(1), last = (d.lastIv*100).toFixed(1);
+  return `<div class="card" style="margin-top:14px"><h2>IV through the session${d.strike?` · ${d.strike}`:""}</h2>
+    <p class="note">${d.sessionDate} · ${d.points.length} stored minutes · ATM ${open}% → ${last}%</p>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}
-      <path d="${path(d.reference)}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
-      <path d="${path(d.session)}" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
+      <path d="${path(d.reference||[], "atmIv")}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
+      <path d="${path(d.points, "callIv")}" fill="none" stroke="var(--call)" stroke-width="1.2"/>
+      <path d="${path(d.points, "putIv")}" fill="none" stroke="var(--put)" stroke-width="1.2"/>
+      <path d="${path(d.points, "atmIv")}" fill="none" stroke="var(--accent)" stroke-width="1.8"/>
     </svg>
-    <p class="note">Solid is this chain's ATM call and put, backed out each 5 minutes, versus that session's open. Dashed is the average decay of ${d.refDates.join(", ")}. Zero is unchanged IV.</p></div>`;
+    <p class="note">${d.note}</p></div>`;
 }
 
 function svgLine(series, color){
@@ -1523,7 +1645,7 @@ function chain(){
   return `<h2 class="page">Chain</h2><div class="layout split">
     <div class="card"><h2 class="muted">IV smile vs SVI fit</h2>${smileSvg}</div>
     <div class="card"><h2 class="muted">Session tape</h2>${tapeSvg}</div>
-  </div>${ofiCard()}${decayChart(scan.ivDecay)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
+  </div>${ofiCard()}${decayChart(scan.ivTape)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
 function journal(){
