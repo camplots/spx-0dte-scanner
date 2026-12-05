@@ -1767,7 +1767,7 @@ function tapeChart(closes, volumes){
 
 function volChart(d){
   if (!d || !Array.isArray(d.rv) || d.rv.length < 2) {
-    return `<div class="card" style="margin-top:14px"><h2>Realized against implied</h2><p class="muted">${(d && d.note) || "No minute bars stored yet."}</p></div>`;
+    return `<div class="card" style="margin-top:14px"><h2>5-minute SPY range vs last chain IV</h2><p class="muted">${(d && d.note) || "No minute bars stored yet."}</p></div>`;
   }
   const ys = d.rv.map(p => p.rv).concat((d.implied||[]).map(p => p.atmIv)).concat((d.impliedAvg||[]).map(p => p.atmIv));
   if (typeof d.liveIv === "number") ys.push(d.liveIv);
@@ -1789,27 +1789,27 @@ function volChart(d){
     return out;
   };
   const hot = new Set(d.spikes || []);
-  const hotPath = line(d.rv.filter(p => hot.has(p.min)), "rv", 1);
   const ticks = [max, (max+min)/2, min];
   let grid = ticks.map(v => `<line x1="${L}" x2="${W-R}" y1="${Y(v).toFixed(1)}" y2="${Y(v).toFixed(1)}" stroke="var(--line)"/><text x="${L-4}" y="${(Y(v)+3).toFixed(1)}" text-anchor="end" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${(v*100).toFixed(0)}</text>`).join("");
   [["9:30",0],["12:00",150],["4:00",390]].forEach(([label, m], n) => {
     grid += `<text x="${X(m).toFixed(1)}" y="${H-4}" text-anchor="${n===2?"end":n===0?"start":"middle"}" fill="var(--muted)" font-size="10" font-family="IBM Plex Mono,monospace">${label}</text>`;
   });
   const flat = !(d.implied && d.implied.length) && typeof d.liveIv === "number"
-    ? `<line x1="${L}" x2="${W-R}" y1="${Y(d.liveIv).toFixed(1)}" y2="${Y(d.liveIv).toFixed(1)}" stroke="var(--fg)" stroke-dasharray="2 3"/>`
+    ? `<line x1="${L}" x2="${W-R}" y1="${Y(d.liveIv).toFixed(1)}" y2="${Y(d.liveIv).toFixed(1)}" stroke="var(--fg)" stroke-width="1.4" stroke-dasharray="4 3"/><text x="${W-R}" y="${(Y(d.liveIv)-4).toFixed(1)}" text-anchor="end" fill="var(--fg)" font-size="10" font-family="IBM Plex Mono,monospace">last ATM IV</text>`
     : "";
+  const dots = typeof d.liveIv === "number" ? d.rv.filter(p => hot.has(p.min) && (d.rv.find(q => q.min===p.min-1) ? !hot.has(p.min-1) : true)).map(p => `<circle cx="${X(p.min).toFixed(1)}" cy="${Y(p.rv).toFixed(1)}" r="2.2" fill="var(--put)"/>`).join("") : "";
   const rvNow = typeof d.rvNow === "number" ? (d.rvNow*100).toFixed(1)+"%" : "—";
   const live = typeof d.liveIv === "number" ? (d.liveIv*100).toFixed(1)+"%" : "—";
   const avg = d.avgReady && typeof d.avgImplied === "number" ? (d.avgImplied*100).toFixed(1)+"%" : "not stored";
-  return `<div class="card" style="margin-top:14px"><h2>Realized against implied</h2>
-    <p class="note">${d.sessionDate || ""} · 5m realized ${rvNow} · chain ATM ${live} · 3-session implied avg ${avg}${d.spike?" · spike":""}${d.flex>0?" · IV flex on":""}</p>
+  return `<div class="card" style="margin-top:14px"><h2>5-minute SPY range vs last chain IV</h2>
+    <p class="note">${d.sessionDate || ""} · range now ${rvNow} · flat line ${live} · 3-session implied path ${avg}</p>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}${flat}
       <path d="${line(d.impliedAvg||[], "atmIv", 8)}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
       <path d="${line(d.implied||[], "atmIv", 8)}" fill="none" stroke="var(--call)" stroke-width="1.5"/>
-      <path d="${line(d.rv, "rv", 8)}" fill="none" stroke="var(--accent)" stroke-width="1.5" opacity="0.85"/>
-      <path d="${hotPath}" fill="none" stroke="var(--put)" stroke-width="2.2"/>
+      <path d="${line(d.rv, "rv", 8)}" fill="none" stroke="var(--accent)" stroke-width="1.6"/>
+      ${dots}
     </svg>
-    <p class="note">${d.note} Gold is realized. Red segments are the spikes. ${d.avgReady ? "Dashed is the 3-session implied average. Green is today's stored implied." : "The dashed flat line is the last chain ATM IV, not a path through the day."}</p></div>`;
+    <p class="note">One moving line only: how wide SPY was over the prior five minutes. The flat line is a single IV, the chain at the last read. A dot marks where a spike starts. There is no second vol path until implied minutes are stored.</p></div>`;
 }
 
 function svgLine(series, color){
