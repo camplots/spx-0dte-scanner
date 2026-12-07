@@ -1164,7 +1164,7 @@ def _fallback(notice):
 
 
 def load_tape():
-    """Fetch delayed SPX options chain from CBOE public endpoint."""
+    """Fetch delayed SPX options chain from CBOE. Fully defensive."""
     url = "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json"
     opener = _opener()
     try:
@@ -1177,7 +1177,7 @@ def load_tape():
                 "Origin": "https://www.cboe.com",
             },
         )
-        with opener.open(req, timeout=15) as res:
+        with opener.open(req, timeout=18) as res:
             raw = res.read()
         data = json.loads(raw)
     except Exception as exc:
@@ -1194,53 +1194,57 @@ def load_tape():
     now = datetime.now(timezone.utc)
 
     for opt in options:
-        symbol = opt.get("option") or ""
-        # OCC-style: SPXWYYMMDDC/PSTRIKE*1000 (8 digits)
-        if len(symbol) < 15:
-            continue
         try:
-            # Take last 15 chars for standard parsing
+            symbol = str(opt.get("option") or "")
+            if len(symbol) < 15:
+                continue
             tail = symbol[-15:]
-            expiry_str = tail[:6]          # YYMMDD
-            right_char = tail[6]           # C or P
+            expiry_str = tail[:6]
+            right_char = tail[6]
+            if right_char not in ("C", "P"):
+                continue
             strike = int(tail[7:]) / 1000.0
-            expiry = datetime.strptime("20" + expiry_str, "%Y%m%d").replace(tzinfo=timezone.utc)
-            if expiry_ts is None or expiry.timestamp() < expiry_ts:
-                expiry_ts = int(expiry.timestamp())
+            if strike <= 0:
+                continue
+            try:
+                expiry = datetime.strptime("20" + expiry_str, "%Y%m%d").replace(tzinfo=timezone.utc)
+                ts = int(expiry.timestamp())
+                if expiry_ts is None or ts < expiry_ts:
+                    expiry_ts = ts
+            except Exception:
+                pass
+
+            bid = float(opt.get("bid") or 0)
+            ask = float(opt.get("ask") or 0)
+            last_px = float(opt.get("last_trade_price") or 0)
+            mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last_px
+            if mid <= 0.02:
+                continue
+            iv = float(opt.get("iv") or 0)
+            if iv <= 0.01 or iv > 3.0:
+                continue
+
+            contracts.append({
+                "strike": strike,
+                "right": "call" if right_char == "C" else "put",
+                "bid": bid or mid,
+                "ask": ask or mid,
+                "last": last_px,
+                "iv": iv,
+                "volume": float(opt.get("volume") or 0),
+                "openInterest": float(opt.get("open_interest") or 0),
+                "delta": float(opt.get("delta") or 0),
+                "gamma": float(opt.get("gamma") or 0),
+            })
         except Exception:
             continue
 
-        bid = float(opt.get("bid") or 0)
-        ask = float(opt.get("ask") or 0)
-        last_px = float(opt.get("last_trade_price") or 0)
-        mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last_px
-        if mid <= 0.02:
-            continue
-        iv = float(opt.get("iv") or 0)
-        if iv <= 0.01 or iv > 3.0:
-            continue
+    if len(contracts) < 10:
+        raise RuntimeError(f"CBOE returned too few valid contracts ({len(contracts)})")
 
-        contracts.append({
-            "strike": strike,
-            "right": "call" if right_char == "C" else "put",
-            "bid": bid or mid,
-            "ask": ask or mid,
-            "last": last_px,
-            "iv": iv,
-            "volume": float(opt.get("volume") or 0),
-            "openInterest": float(opt.get("open_interest") or 0),
-            "delta": float(opt.get("delta") or 0),
-            "gamma": float(opt.get("gamma") or 0),
-        })
-
-    if not contracts:
-        raise RuntimeError("CBOE returned empty chain")
-
-    # Prefer nearest expiry (ideally 0DTE)
     if expiry_ts is None:
         expiry_ts = int(now.timestamp()) + 3600
 
-    # Minimal closes/volumes so existing analysis does not crash
     closes = [spot] * 40
     volumes = [0.0] * 40
 
@@ -1253,11 +1257,6 @@ def load_tape():
         "asOf": datetime.now(timezone.utc).isoformat(),
         "source": "cboe-delayed",
     }
-
-
-_IV_FILE = Path(__file__).resolve().parent / "data" / "iv_minutes.json"
-_IV_STARTED = False
-
 
 def _read_iv_bars():
     try:
