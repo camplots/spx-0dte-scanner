@@ -11,6 +11,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from http.cookiejar import CookieJar
 from pathlib import Path
@@ -19,7 +20,16 @@ from zoneinfo import ZoneInfo
 from fastapi import FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
-app = FastAPI(title="SPY 0DTE Desk")
+@asynccontextmanager
+async def _lifespan(_app):
+    try:
+        _start_iv_recorder()
+    except Exception:
+        pass
+    yield
+
+
+app = FastAPI(title="SPY 0DTE Desk", lifespan=_lifespan)
 
 YEAR_MIN = 365.25 * 24 * 60
 ET = ZoneInfo("America/New_York")
@@ -1334,7 +1344,6 @@ def _iv_recorder():
             pass
 
 
-@app.on_event("startup")
 def _start_iv_recorder():
     global _IV_STARTED
     if _IV_STARTED:
