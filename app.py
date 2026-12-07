@@ -1168,7 +1168,17 @@ def load_tape():
     url = "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json"
     opener = _opener()
     try:
-        raw = _get(opener, url)
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": _UA,
+                "Accept": "application/json,text/plain,*/*",
+                "Referer": "https://www.cboe.com/",
+                "Origin": "https://www.cboe.com",
+            },
+        )
+        with opener.open(req, timeout=15) as res:
+            raw = res.read()
         data = json.loads(raw)
     except Exception as exc:
         raise RuntimeError(f"CBOE fetch failed: {exc}") from exc
