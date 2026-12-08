@@ -1164,8 +1164,8 @@ def _fallback(notice):
 
 
 def load_tape():
-    """CBOE delayed SPX chain. Never raises — falls back to bundled data."""
-    url = "https://cdn.cboe.com/api/global/delayed_quotes/options/_SPX.json"
+    """CBOE delayed SPX chain (always attempted, even outside cash session). Falls back to bundled only on fetch failure."""
+    url = "https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json"
     try:
         req = urllib.request.Request(
             url,
@@ -1360,14 +1360,6 @@ def _start_iv_recorder():
 def scan_payload():
     with _LOCK:
         now = time.time()
-        if not _session_open():
-            cached = _saved()
-            if cached and now - _CACHE["at"] < _ttl():
-                return cached
-            payload = _fallback("")
-            payload["live"] = False
-            _remember(payload)
-            return payload
         if now < _COOL["until"]:
             return _fallback("Next live read is on a cool-down.")
         cached = _saved()
@@ -1603,7 +1595,7 @@ function paint(){
   $("pressure").innerHTML = board ? pressure() + ofiCard() : "";
   if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
-    const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut, so this is the last chain, not a live print.");
+    const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut — delayed CBOE chain (last available print).");
     $("note").textContent = scan.notice ? scan.notice : base;
   } else {
     $("note").textContent = "";
