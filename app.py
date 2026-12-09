@@ -1846,6 +1846,8 @@ def _keep_entry(base, incoming):
         out["liveMark"] = incoming["liveMark"]
     if incoming.get("profitLoss") is not None:
         out["profitLoss"] = incoming["profitLoss"]
+    if isinstance(incoming.get("order"), dict):
+        out["order"] = incoming["order"]
     if "markNote" in incoming:
         out["markNote"] = incoming.get("markNote") or ""
     if out.get("entryBid") is None and incoming.get("entryBid") is not None:
@@ -2101,12 +2103,128 @@ def record_ideas(book, ideas, tape):
             "markNote": "",
             "manual": bool(idea.get("manual")),
             "entryQuote": str(tape.get("quoteTime") or tape.get("asOf") or ""),
+            "order": {
+                "venue": "paper",
+                "state": "working_entry",
+                "entryLimit": idea.get("debit"),
+                "entryWaitMin": 3 if idea.get("kind") in ("strangle", "straddle") else 2,
+                "exit": "legs",
+            },
         })
         wrote = True
     book["rows"] = book["rows"][:400]
     if wrote:
         save_book(book)
     return wrote
+
+
+def _quote_side(contracts, right, strike, side):
+    for contract in contracts:
+        if contract.get("right") != right:
+            continue
+        if abs(float(contract.get("strike") or 0) - float(strike)) > 0.6:
+            continue
+        if not contract.get("quoted"):
+            continue
+        px = float(contract.get(side) or 0)
+        if px > 0:
+            return px
+    return None
+
+
+def manage_orders(book, tape):
+    """Paper order process. Entry is a limit. Exit sells each option on its own, never as a combo."""
+    now = datetime.now(timezone.utc)
+    contracts = tape.get("contracts") or []
+    book = load_book()
+    changed = False
+    for row in book["rows"]:
+        if row.get("status") == "closed":
+            continue
+        order = row.get("order") if isinstance(row.get("order"), dict) else None
+        if not order:
+            continue
+        opened = datetime.fromisoformat(row["ts"])
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        elapsed = (now - opened).total_seconds() / 60.0
+        if order.get("state") == "working_entry":
+            asks = []
+            for leg in row.get("legs") or []:
+                ask = _quote_side(contracts, leg.get("right"), leg.get("strike"), "ask")
+                if ask is None:
+                    asks = None
+                    break
+                asks.append(ask * float(leg.get("qty") or 1))
+            if asks is None:
+                order["note"] = "No ask. Entry limit stays."
+            else:
+                ask_now = round(sum(asks), 2)
+                limit = float(order.get("entryLimit") or row.get("debit") or 0)
+                if ask_now <= limit + 1e-9:
+                    order["state"] = "filled"
+                    order["filledAt"] = now.isoformat()
+                    order["fillAsk"] = ask_now
+                    order["note"] = "Filled at the ask. Exit will sell each option on its own."
+                    shares = []
+                    for leg in row.get("legs") or []:
+                        ask = _quote_side(contracts, leg.get("right"), leg.get("strike"), "ask") or 0
+                        shares.append(ask * float(leg.get("qty") or 1))
+                    total = sum(shares) or 1
+                    target = float(row.get("takeProfit") or ask_now)
+                    order["exitLegs"] = []
+                    for leg, share in zip(row.get("legs") or [], shares):
+                        order["exitLegs"].append({
+                            "right": leg.get("right"),
+                            "strike": leg.get("strike"),
+                            "qty": leg.get("qty") or 1,
+                            "limit": round(target * share / total, 2),
+                            "state": "working",
+                        })
+                elif elapsed >= float(order.get("entryWaitMin") or 3):
+                    order["state"] = "cancelled"
+                    order["note"] = "Entry limit was not filled. Cancelled."
+                    _lock_row(row, float(row.get("debit") or 0), "unfilled")
+                    row["realizedReturn"] = 0.0
+                    row["profitLoss"] = 0.0
+            changed = True
+        elif order.get("state") == "filled":
+            due = elapsed >= float(row.get("durationMin") or 0)
+            sold = []
+            for leg in order.get("exitLegs") or []:
+                bid = _quote_side(contracts, leg.get("right"), leg.get("strike"), "bid")
+                if bid is None:
+                    sold = None
+                    break
+                if due or bid + 1e-9 >= float(leg.get("limit") or 0):
+                    leg["state"] = "sold"
+                    leg["fillBid"] = bid
+                sold.append(bid * float(leg.get("qty") or 1) if leg.get("state") == "sold" else 0)
+            if sold is None:
+                order["note"] = "No bid on a leg."
+            elif all(leg.get("state") == "sold" for leg in order.get("exitLegs") or []):
+                exit_px = round(sum(sold), 2)
+                _lock_row(row, exit_px, "target" if not due else "time")
+                order["state"] = "closed"
+                order["note"] = "Closed by selling each option. Not sent as a combo."
+            else:
+                order["note"] = "Holding. Each leg sells on its own limit, or at the bid if the hold ends."
+            changed = True
+    if changed:
+        save_book(book)
+    return book
+    if len(xs) < 5 or len(xs) != len(ys):
+        return None
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    num = dx = dy = 0.0
+    for x, y in zip(xs, ys):
+        a, b = x - mx, y - my
+        num += a * b
+        dx += a * a
+        dy += b * b
+    den = math.sqrt(dx * dy)
+    return num / den if den else 0.0
 
 
 def _pearson(xs, ys):
@@ -2288,6 +2406,7 @@ def scan_payload(force=False):
         payload["live"] = payload["source"] in ("cboe-delayed", "yahoo-15m")
         if payload["live"]:
             mark_open(book, tape, bool(payload["features"].get("marketOpen")))
+            manage_orders(book, tape)
             if payload["source"] == "yahoo-15m":
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
@@ -2331,7 +2450,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-21", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-22", "store": "github" if _GH_TOKEN else "local", "broker": "paper"}
 
 
 @app.post("/api/book/merge")
@@ -2983,6 +3102,7 @@ function journal(){
       </div>
       <p class="note">${n==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − ask "+money(r.debit)+") × $100. Mid is not used."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
+      ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open.</p>`;
