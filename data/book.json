@@ -1,0 +1,15 @@
+{
+  "rows": [],
+  "weights": {
+    "gammaPerDollar": 18.0,
+    "residual": 14.0,
+    "expectedReturn": 42.0,
+    "direction": 10.0,
+    "ivRv": 12.0,
+    "flow": 12.0,
+    "minExpectedReturn": 0.04
+  },
+  "discovered": {},
+  "notes": [],
+  "search": []
+}
