@@ -2548,7 +2548,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-39", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-40", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -2723,11 +2723,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   #view { scroll-margin-top: 72px; }
   .jcard h3 { margin:0; font-size:18px; }
   .jcard .between { align-items:center; }
-  .jcard .stats { grid-template-columns:1fr 1fr; }
   .jcard .meta { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
   .jcard .meta p { margin:0; }
-  .jcard form { display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:stretch; margin-top:12px; }
-  .jcard form input, .jcard form button { width:100%; height:44px; }
+  .jcard form { display:grid; grid-template-columns:1fr; gap:8px; justify-items:center; margin-top:12px; }
+  .jcard form input { width:8rem; height:44px; text-align:center; }
+  .jcard form button { width:100%; height:44px; text-align:center; }
   .pop { position:fixed; inset:0; background:rgba(10,8,8,.62); z-index:20; display:flex; align-items:center; justify-content:center; padding:16px; }
   .pop .card { width:min(420px, 100%); }
 </style>
