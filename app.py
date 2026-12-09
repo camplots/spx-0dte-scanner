@@ -1923,7 +1923,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-1"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-2"}
 
 
 @app.get("/api/book")
@@ -2296,7 +2296,7 @@ function trades(){
     ${scan.ideas.map(i => card(i,false)).join("")}
     ${scan.combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
     ${scan.combos.map(i => card(i,false)).join("")}
-    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">These stay off the automatic book. Take it to record the debit and the target. The next chain's bid is checked against that target until it locks. A locked result is not rewritten.</p>` : ""}
+    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">These stay off the automatic book. Take it to record what you pay and the price you plan to sell at. The next chain's bid is checked against that sell target until it locks. A locked result is not rewritten.</p>` : ""}
     ${scan.watch.map(i => card(i,true)).join("")}
   </div></div>${logicList()}`;
 }
@@ -2446,10 +2446,10 @@ function chain(){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
-  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
+  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
     <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
-  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
+    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
+  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
   return `<h2 class="page">Journal</h2><p class="muted">The book is on the server. Take a name under the hurdle and it is recorded with its target. The bid on the next chain updates the mark. It locks when the bid reaches the target or the hold ends. Later learning does not change a locked number.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
