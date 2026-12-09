@@ -1056,7 +1056,7 @@ def analyze(tape, weights=None, prior=None):
     used, kept = set(), []
     for row in combos:
         key = "|".join(f"{leg['right']}{leg['strike']}" for leg in row["legs"])
-        if key in used:
+        if key in used or any(_too_close(row, have) for have in kept):
             continue
         used.add(key)
         kept.append(row)
@@ -2110,7 +2110,7 @@ def fill_sample(book, payload, tape):
         if len(chosen) >= need:
             break
         label = idea.get("label")
-        if not label or label in held:
+        if label in held or any(_too_close(idea, have) for have in list(open_rows) + chosen):
             continue
         if float(idea.get("expectedReturn") or -9) < 0:
             continue
@@ -2130,7 +2130,24 @@ def fill_sample(book, payload, tape):
     return load_book()
 
 
-def record_ideas(book, ideas, tape):
+def _too_close(left, right, tol=15):
+    a = left.get("legs") if isinstance(left, dict) else None
+    b = right.get("legs") if isinstance(right, dict) else None
+    if not a or not b or len(a) != len(b):
+        return False
+    used = set()
+    for leg in a:
+        hit = None
+        for i, other in enumerate(b):
+            if i in used or leg.get("right") != other.get("right"):
+                continue
+            if abs(float(leg.get("strike") or 0) - float(other.get("strike") or 0)) <= tol:
+                hit = i
+                break
+        if hit is None:
+            return False
+        used.add(hit)
+    return True
     book = load_book()
     now = datetime.now(timezone.utc)
     wrote = False
@@ -2139,6 +2156,8 @@ def record_ideas(book, ideas, tape):
         if not label:
             continue
         if any(row.get("label") == label and row.get("status") != "closed" for row in book["rows"]):
+            continue
+        if any(row.get("status") != "closed" and _too_close(idea, row) for row in book["rows"]):
             continue
         duplicate = False
         for row in book["rows"]:
@@ -2526,7 +2545,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-35", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-36", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2928,12 +2947,30 @@ function liveOpp(idea){
   return !(typeof idea.sellBid === "number" && idea.sellBid >= idea.takeProfit);
 }
 
+function heldRows(){
+  return (book.rows || []).filter(r => r.status !== "closed" && r.label);
+}
 function held(){
+  return new Set(heldRows().map(r => r.label));
+}
+function near(a, b){
+  const al = a.legs || [], bl = b.legs || [];
+  if (!al.length || al.length !== bl.length) return false;
+  const used = new Set();
+  return al.every(leg => {
+    const i = bl.findIndex((other, n) => !used.has(n) && other.right === leg.right && Math.abs(other.strike - leg.strike) <= 15);
+    if (i < 0) return false;
+    used.add(i);
+    return true;
+  });
+}
   return new Set((book.rows || []).filter(r => r.status !== "closed").map(r => r.label));
 }
 
 function card(idea, muted){
   if (!liveOpp(idea) || held().has(idea.label)) return "";
+  const open = [...heldRows()];
+  if (open.some(row => near(idea, row))) return "";
   const right = idea.legs[0] && idea.legs[0].right;
   const tone = muted ? "var(--line)" : idea.kind==="single" && right==="put" ? "var(--put)" : idea.kind==="single" ? "var(--call)" : "var(--accent)";
   return `<article class="card idea" style="opacity:${muted?0.8:1}">
@@ -2986,7 +3023,7 @@ function logicList(){
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
-      <li>IV drifts down through a session. That drift is the stored slope. Two drops are larger and on the clock: the first 20 minutes, when the overnight premium is sold, and the last 30 minutes of a same-day expiry. A hold that overlaps either window is repriced with that drop in it. A trade can still be taken. It is not filled if the drop leaves expected return below zero.</li>
+      <li>Two trades are the same trade if each leg is within 15 points of the other. The second is not shown and is not taken.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
