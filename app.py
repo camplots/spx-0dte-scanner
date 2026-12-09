@@ -1207,14 +1207,34 @@ def _occ_date(symbol):
     return None
 
 
-def _yahoo_tape():
-    """15-minute delayed SPX bids and asks. The index last sale is not the quote."""
+_YAHOO_ERROR = {"text": ""}
+
+
+def _px(value):
+    if isinstance(value, dict):
+        value = value.get("raw")
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _yahoo_get(url):
+    req = urllib.request.Request(
+        url,
+        headers={"User-Agent": _UA, "Accept": "text/html,application/json;q=0.9,*/*;q=0.8", "Referer": "https://finance.yahoo.com/"},
+    )
+    with urllib.request.urlopen(req, timeout=40) as res:
+        return res.read()
+
+
+def _yahoo_api_result():
     cj = CookieJar()
     opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
 
     def get(url):
-        req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json,text/plain,*/*"})
-        with opener.open(req, timeout=25) as res:
+        req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json,text/plain,*/*", "Referer": "https://finance.yahoo.com/"})
+        with opener.open(req, timeout=40) as res:
             return res.read()
 
     try:
@@ -1222,19 +1242,44 @@ def _yahoo_tape():
     except Exception:
         pass
     crumb = get("https://query1.finance.yahoo.com/v1/test/getcrumb").decode().strip()
-    if not crumb or crumb.startswith("<"):
-        return None
+    if not crumb or crumb.startswith("<") or len(crumb) > 40:
+        raise RuntimeError("Yahoo did not return a crumb")
     raw = get("https://query2.finance.yahoo.com/v7/finance/options/%5ESPX?crumb=" + urllib.parse.quote(crumb))
-    result = json.loads(raw)["optionChain"]["result"][0]
+    return json.loads(raw)["optionChain"]["result"][0]
+
+
+def _yahoo_page_result():
+    page = _yahoo_get("https://finance.yahoo.com/quote/%5ESPX/options/").decode("utf-8", "replace")
+    start = page.find('{\\"optionChain\\"')
+    if start < 0:
+        raise RuntimeError("Yahoo page had no option chain")
+    end = start
+    while True:
+        end = page.find('"', end)
+        if end < 0:
+            raise RuntimeError("Yahoo page chain was cut off")
+        slashes = 0
+        k = end - 1
+        while k >= 0 and page[k] == "\\":
+            slashes += 1
+            k -= 1
+        if slashes % 2 == 0:
+            break
+        end += 1
+    data = json.loads(json.loads('"' + page[start:end] + '"'))
+    return data["optionChain"]["result"][0]
+
+
+def _tape_from_yahoo(result):
     block = (result.get("options") or [None])[0]
     if not block:
-        return None
+        raise RuntimeError("Yahoo chain had no contracts")
     rows = []
     for side, right in (("calls", "call"), ("puts", "put")):
         for row in block.get(side) or []:
-            bid = float(row.get("bid") or 0)
-            ask = float(row.get("ask") or 0)
-            strike = float(row.get("strike") or 0)
+            bid = _px(row.get("bid"))
+            ask = _px(row.get("ask"))
+            strike = _px(row.get("strike"))
             if strike <= 0 or bid <= 0 or ask < bid:
                 continue
             rows.append({
@@ -1242,9 +1287,9 @@ def _yahoo_tape():
                 "right": right,
                 "bid": bid,
                 "ask": ask,
-                "last": float(row.get("lastPrice") or 0),
-                "volume": float(row.get("volume") or 0),
-                "openInterest": float(row.get("openInterest") or 0),
+                "last": _px(row.get("lastPrice")),
+                "volume": _px(row.get("volume")),
+                "openInterest": _px(row.get("openInterest")),
                 "symbol": str(row.get("contractSymbol") or ""),
                 "quoted": True,
             })
@@ -1263,18 +1308,18 @@ def _yahoo_tape():
             continue
         forwards.append((abs(call_mid - put_mid), strike + call_mid - put_mid))
     if len(forwards) < 3:
-        return None
+        raise RuntimeError("Yahoo chain had no usable call and put pair")
     forwards.sort()
     spot = median([fwd for _, fwd in forwards[:8]])
     if not spot or spot < 1000:
-        return None
+        raise RuntimeError("Yahoo forward was not a usable underlying")
     code = next((d for d in (_occ_date(row["symbol"]) for row in rows) if d), None)
     if not code:
-        return None
+        raise RuntimeError("Yahoo chain had no expiry")
     exp_local = datetime.strptime("20" + code, "%Y%m%d").replace(hour=16, minute=0, tzinfo=ET)
     now = datetime.now(ET)
     if exp_local <= now:
-        return None
+        raise RuntimeError("Yahoo front expiry is already past")
     t_exp = max((exp_local - now).total_seconds() / 60.0, 1.0) / YEAR_MIN
     contracts = []
     for row in rows:
@@ -1286,7 +1331,7 @@ def _yahoo_tape():
             continue
         contracts.append({**row, "iv": iv})
     if len(contracts) < 20:
-        return None
+        raise RuntimeError(f"Yahoo chain only priced {len(contracts)} contracts")
     fetched = datetime.now(timezone.utc)
     stamp = fetched.astimezone(ET).strftime("%Y-%m-%dT%H:%M:%S")
     return {
@@ -1303,15 +1348,25 @@ def _yahoo_tape():
     }
 
 
+def _yahoo_tape():
+    """15-minute delayed SPX bids and asks. The index last sale is not the quote."""
+    errors = []
+    for name, fetch in (("api", _yahoo_api_result), ("page", _yahoo_page_result)):
+        try:
+            return _tape_from_yahoo(fetch())
+        except Exception as exc:
+            errors.append(f"{name}: {exc.__class__.__name__}: {exc}")
+    raise RuntimeError(" | ".join(errors)[:400])
+
+
 def load_tape():
     """Yahoo 15-minute SPX bids and asks. CBOE is only the fallback."""
     try:
         tape = _yahoo_tape()
-        if tape:
-            return tape
-    except Exception:
-        pass
-    try:
+        _YAHOO_ERROR["text"] = ""
+        return tape
+    except Exception as exc:
+        _YAHOO_ERROR["text"] = f"Yahoo quotes failed ({exc})."
         data = _cboe_json("https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json")
         payload = data.get("data") or {}
         spot = float(payload.get("current_price") or 0)
@@ -1857,6 +1912,8 @@ def scan_payload(force=False):
         else:
             payload["notice"] = "CBOE did not return a chain. Showing the stored chain. The book was not changed."
         payload["book"] = load_book()
+        if _YAHOO_ERROR["text"] and payload.get("source") != "yahoo-15m":
+            payload["notice"] = (_YAHOO_ERROR["text"] + " " + (payload.get("notice") or "")).strip()
         _remember(payload)
         _COOL["until"] = 0.0
         return payload
@@ -1864,7 +1921,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spy-front-expiry-desk"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "yahoo-2"}
 
 
 @app.get("/api/book")
