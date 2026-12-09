@@ -2516,7 +2516,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-43", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-44", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -2561,10 +2561,14 @@ def api_take(body: dict = Body(...)):
     ideas = list(payload.get("watch") or []) + list(payload.get("ideas") or []) + list(payload.get("combos") or [])
     idea = next((row for row in ideas if str(row.get("id")) == wanted), None)
     book = load_book()
+    if idea is None:
+        book["error"] = "That trade is not on the last scan. Scan again, then take it."
+        return book
     if any(row.get("label") == idea.get("label") and row.get("status") != "closed" for row in book["rows"]):
         book["error"] = "That trade is already open. It is on Journal."
         return book
-        book["error"] = "That trade is not on the last scan. Scan again, then take it."
+    if float(idea.get("expectedReturn") or -9) < 0:
+        book["error"] = "Expected return is negative. Not a trade."
         return book
     sell = idea.get("sellBid")
     target = idea.get("takeProfit")
@@ -2972,6 +2976,7 @@ function near(a, b){
 
 function card(idea, muted){
   if (!liveOpp(idea) || held().has(idea.label)) return "";
+  if (Number(idea.expectedReturn) < 0) return "";
   const open = [...heldRows()];
   if (open.some(row => near(idea, row))) return "";
   const right = idea.legs[0] && idea.legs[0].right;
