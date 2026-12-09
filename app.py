@@ -2313,7 +2313,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-19", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-20", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2942,35 +2942,44 @@ function pnlOf(paid, mark, stored){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
+  const pnl = r => pnlOf(r.debit, r.status==="closed" ? r.exitDebit : r.liveMark, r.profitLoss);
+  const closedPnl = closed.map(pnl).filter(n => n!=null);
+  const total = closedPnl.reduce((s,n)=>s+n, 0);
+  const wins = closedPnl.filter(n => n>0).length;
+  const tiles = [
+    ["Open", String(open.length)],
+    ["Closed", String(closed.length)],
+    ["Wins", closed.length ? wins+"/"+closed.length : "—"],
+    ["Profit/loss", closedPnl.length ? money(total) : "—"]
+  ];
   const openHtml = open.length ? open.map(r => {
     const now = r.liveMark;
-    const pnl = pnlOf(r.debit, now, r.profitLoss);
-    const tone = pnl==null ? "muted" : pnl>=0 ? "call" : "put";
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
+    const n = pnl(r);
+    const tone = n==null ? "muted" : n>=0 ? "call" : "put";
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Bid (sell)</span><b>${now==null?"—":money(now)}</b></div>
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>Profit/loss</span><b class="${tone}">${pnl==null?"—":money(pnl)}</b></div>
+        <div class="stat"><span>Profit/loss</span><b class="${tone}">${n==null?"—":money(n)}</b></div>
       </div>
-      <p class="note">${pnl==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − ask "+money(r.debit)+") × $100. Mid is not used."}</p>
+      <p class="note">${n==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − ask "+money(r.debit)+") × $100. Mid is not used."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
-  }).join("") : `<p class="empty">Nothing open. Take a name on Trades and it moves here.</p>`;
-  const closedHtml = closed.slice(0,30).map(r => {
-    const pnl = pnlOf(r.debit, r.exitDebit, r.profitLoss);
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(pnl||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
-      <div class="stats" style="margin-top:10px">
-        <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
-        <div class="stat"><span>Sold (bid)</span><b>${money(r.exitDebit||0)}</b></div>
-        <div class="stat"><span>Take profit</span><b>${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>Profit/loss</span><b class="${(pnl||0)>=0?"call":"put"}">${pnl==null?"—":money(pnl)}</b></div>
-      </div>
-      <p class="note">${pnl==null?"":"Profit/loss is (bid "+money(r.exitDebit||0)+" − ask "+money(r.debit)+") × $100. Mid is not used. "}${r.closeReason||"closed"}</p></article>`;
-  }).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">You pay the ask. You sell at the bid. Profit/loss is that bid minus that ask, times $100. Mid is not used.</p>
-    <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
+  }).join("") : `<p class="empty">Nothing open.</p>`;
+  const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : "Closed";
+  const closedHtml = closed.length ? closed.slice(0,40).map(r => {
+    const n = pnl(r);
+    const tone = n==null ? "muted" : n>=0 ? "call" : "put";
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
+      <div class="between note" style="margin-top:8px"><span>Ask ${money(r.debit)} → bid ${money(r.exitDebit||0)}</span><span>${reason(r)} · ${r.durationMin} min</span></div></article>`;
+  }).join("") : `<p class="empty">No closed trades.</p>`;
+  return `<h2 class="page">Journal</h2>
+    <div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b class="${k==="Profit/loss"?(total>=0?"call":"put"):""}">${v}</b></div>`).join("")}</div>
+    <p class="muted" style="margin-top:10px">You pay the ask. You sell at the bid. Profit/loss is that bid minus that ask, times $100. Mid is not used.</p>
+    <h2 style="margin-top:16px">Open · ${open.length}</h2>${openHtml}
+    <h2 style="margin-top:16px">Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
 function mean(xs){ return xs.length ? xs.reduce((s,x)=>s+x,0)/xs.length : 0; }
