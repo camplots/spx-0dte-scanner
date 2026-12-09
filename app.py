@@ -1638,7 +1638,30 @@ def load_book():
     return {"rows": rows[:400], "weights": weights, "discovered": discovered, "notes": notes[:40]}
 
 
+def _merge_rows(left, right):
+    by_id = {}
+    for row in list(left or []) + list(right or []):
+        if not isinstance(row, dict) or not row.get("id") or not row.get("label"):
+            continue
+        prev = by_id.get(row["id"])
+        if prev is None:
+            by_id[row["id"]] = row
+            continue
+        if prev.get("status") == "closed":
+            continue
+        if row.get("status") == "closed":
+            by_id[row["id"]] = row
+    rows = list(by_id.values())
+    rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
+    return rows[:400]
+
+
 def save_book(book):
+    if not book.get("rows"):
+        current = load_book()
+        if current.get("rows"):
+            book = dict(book)
+            book["rows"] = current["rows"]
     _BOOK.parent.mkdir(parents=True, exist_ok=True)
     tmp = _BOOK.with_suffix(".tmp")
     tmp.write_text(json.dumps(book))
@@ -1937,7 +1960,16 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-7"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-8"}
+
+
+@app.post("/api/book/merge")
+def api_merge(body: dict = Body(...)):
+    incoming = body.get("rows") if isinstance(body.get("rows"), list) else []
+    book = load_book()
+    book["rows"] = _merge_rows(book.get("rows"), incoming)
+    save_book(book)
+    return load_book()
 
 
 @app.get("/api/book")
@@ -2114,16 +2146,39 @@ const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["lear
 const KEY = "rail-book-v1";
 const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
 let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
-let book = { rows: [], weights: {...WEIGHTS0}, discovered: {}, notes: [] };
+let book = loadBook();
 const $ = (id) => document.getElementById(id);
 
 function loadBook(){
   try {
     const p = JSON.parse(localStorage.getItem(KEY) || "");
-    return { rows: Array.isArray(p.rows) ? p.rows : [], weights: {...WEIGHTS0, ...(p.weights||{})}, notes: p.notes || [] };
-  } catch { return { rows: [], weights: {...WEIGHTS0}, notes: [] }; }
+    return { rows: Array.isArray(p.rows) ? p.rows : [], weights: {...WEIGHTS0, ...(p.weights||{})}, discovered: p.discovered || {}, notes: p.notes || [] };
+  } catch { return { rows: [], weights: {...WEIGHTS0}, discovered: {}, notes: [] }; }
 }
-function save(){ localStorage.setItem(KEY, JSON.stringify(book)); }
+function mergeRows(left, right){
+  const by = new Map();
+  [...(left||[]), ...(right||[])].forEach(row => {
+    if (!row || !row.id || !row.label) return;
+    const prev = by.get(row.id);
+    if (!prev) { by.set(row.id, row); return; }
+    if (prev.status === "closed") return;
+    if (row.status === "closed") by.set(row.id, row);
+  });
+  return [...by.values()].sort((a,b) => String(b.ts||"").localeCompare(String(a.ts||""))).slice(0,400);
+}
+function remember(next){
+  if (!next || !Array.isArray(next.rows)) return book;
+  book = {
+    ...book,
+    ...next,
+    rows: mergeRows(book.rows, next.rows),
+    weights: next.weights || book.weights,
+    notes: next.notes || book.notes,
+    discovered: next.discovered || book.discovered
+  };
+  try { localStorage.setItem(KEY, JSON.stringify(book)); } catch (e) {}
+  return book;
+}
 function pct(n,d=2){ return (n*100).toFixed(d) + "%"; }
 function money(n){ const s = n<0?"-":""; return s + "$" + Math.abs(n).toFixed(2); }
 function dollars(debit, realized){ return realized * debit * 100; }
@@ -2156,7 +2211,7 @@ function ingest(ideas){
     });
   });
   book.rows = book.rows.slice(0, 400);
-  save();
+  remember(book);
 }
 
 async function run(force){
@@ -2174,7 +2229,7 @@ async function run(force){
     else if (hot && !flowHot && data.features.marketOpen && soundOn && armed) chime();
     flowHot = hot;
     seen = new Set(ids);
-    if (data.book && Array.isArray(data.book.rows)) book = data.book;
+    if (data.book && Array.isArray(data.book.rows)) remember(data.book);
     scan = data;
   } catch (err) {
     scan = scan || null;
@@ -2546,10 +2601,8 @@ function bind(){
   document.querySelectorAll("[data-take]").forEach(b => b.onclick = async () => {
     b.disabled = true;
     const res = await fetch("/api/book/take", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: b.dataset.take})});
-    if (res.ok) {
-      book = await res.json();
-      if (!book.error) tab = "journal";
-    }
+    if (res.ok) remember(await res.json());
+    if (!book.error) tab = "journal";
     paint();
   });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = async (e) => {
@@ -2557,13 +2610,13 @@ function bind(){
     const n = Number(form.querySelector("input").value);
     if (!isFinite(n) || n < 0) return;
     const res = await fetch("/api/book/close", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: form.dataset.id, exitDebit: n})});
-    if (res.ok) book = await res.json();
+    if (res.ok) remember(await res.json());
     paint();
   });
   const refitBtn = $("refit");
   if (refitBtn) refitBtn.onclick = async () => {
     const res = await fetch("/api/book/refit", {method:"POST"});
-    if (res.ok) book = await res.json();
+    if (res.ok) remember(await res.json());
     paint();
   };
 }
@@ -2572,7 +2625,17 @@ $("sound").onclick = () => { soundOn = !soundOn; paint(); };
 $("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
 setInterval(() => { if (!busy) run(true); }, 60000);
-fetch("/api/book").then(r => r.ok ? r.json() : null).then(data => { if (data && Array.isArray(data.rows)) { book = data; if (!busy) paint(); } }).catch(() => {});
+fetch("/api/book").then(r => r.ok ? r.json() : null).then(async data => {
+  if (!data || !Array.isArray(data.rows)) return;
+  const serverIds = new Set(data.rows.map(r => r.id));
+  remember(data);
+  const missing = (book.rows || []).filter(r => !serverIds.has(r.id));
+  if (missing.length) {
+    const res = await fetch("/api/book/merge", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({rows: book.rows})});
+    if (res.ok) remember(await res.json());
+  }
+  if (!busy) paint();
+}).catch(() => {});
 run(true);
 </script>
 </body>
