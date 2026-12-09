@@ -1840,14 +1840,15 @@ def _keep_entry(base, incoming):
         out["closeReason"] = incoming.get("closeReason")
         out["liveMark"] = incoming.get("liveMark", base.get("liveMark"))
         out["profitLoss"] = incoming.get("profitLoss", base.get("profitLoss"))
+        out["path"] = incoming.get("path") or base.get("path") or []
         out["markNote"] = ""
         return out
     if incoming.get("liveMark") is not None:
         out["liveMark"] = incoming["liveMark"]
     if incoming.get("profitLoss") is not None:
         out["profitLoss"] = incoming["profitLoss"]
-    if isinstance(incoming.get("order"), dict):
-        out["order"] = incoming["order"]
+    if isinstance(incoming.get("path"), list):
+        out["path"] = incoming["path"]
     if "markNote" in incoming:
         out["markNote"] = incoming.get("markNote") or ""
     if out.get("entryBid") is None and incoming.get("entryBid") is not None:
@@ -2023,6 +2024,11 @@ def mark_open(book, tape, session_open):
         mark = round(total, 2)
         row["liveMark"] = mark
         row["profitLoss"] = round((mark - float(row.get("debit") or 0)) * 100, 2)
+        path = row.get("path") if isinstance(row.get("path"), list) else []
+        stamp = str(tape.get("quoteTime") or tape.get("asOf") or now.isoformat())
+        if not path or path[-1].get("t") != stamp:
+            path.append({"t": stamp, "bid": mark, "pnl": row["profitLoss"]})
+            row["path"] = path[-80:]
         opened = datetime.fromisoformat(row["ts"])
         if opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
@@ -2493,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-27", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-28", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2711,10 +2717,12 @@ function freeze(base, next){
     out.closedTs = next.closedTs;
     out.closeReason = next.closeReason;
     out.liveMark = next.liveMark;
+    if (Array.isArray(next.path)) out.path = next.path;
     out.markNote = "";
     return out;
   }
   if (next.liveMark != null) out.liveMark = next.liveMark;
+  if (Array.isArray(next.path)) out.path = next.path;
   if ("markNote" in next) out.markNote = next.markNote || "";
   return out;
 }
@@ -3134,6 +3142,23 @@ function pnlOf(paid, mark, stored){
   return Math.round((mark - paid) * 10000) / 100;
 }
 
+function pathChart(row){
+  const pts = Array.isArray(row.path) ? row.path.filter(p => p && isFinite(p.pnl)) : [];
+  if (pts.length < 2) return `<p class="note">Path starts on the next chain read.</p>`;
+  const ys = pts.map(p => p.pnl);
+  const lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+  const span = hi - lo || 1;
+  const x = i => pts.length===1 ? 0 : (i/(pts.length-1))*100;
+  const y = v => 28 - ((v-lo)/span)*24;
+  const line = pts.map((p,i) => `${i?"L":"M"}${x(i).toFixed(1)},${y(p.pnl).toFixed(1)}`).join(" ");
+  const zero = y(0);
+  const end = ys[ys.length-1];
+  return `<svg viewBox="0 0 100 32" preserveAspectRatio="none" style="width:100%;height:56px;margin-top:8px">
+    <line x1="0" x2="100" y1="${zero}" y2="${zero}" stroke="var(--line)" stroke-dasharray="2 2"/>
+    <path d="${line}" fill="none" stroke="${end>=0?"var(--call)":"var(--put)"}" stroke-width="1.6"/>
+  </svg><p class="note">Position value from the paid ask. Zero is flat. Last ${money(end)}.</p>`;
+}
+
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
@@ -3161,6 +3186,7 @@ function journal(){
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
+      ${pathChart(r)}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Close at</label><input value="${now==null?"":now}" inputmode="decimal"/><button class="solid" type="submit">Close Position</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open.</p>`;
   const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : "Closed";
@@ -3168,7 +3194,8 @@ function journal(){
     const n = pnl(r);
     const tone = n==null ? "muted" : n>=0 ? "call" : "put";
     return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
-      <div class="between note" style="margin-top:8px"><span>Ask ${money(r.debit)} → bid ${money(r.exitDebit||0)}</span><span>${reason(r)} · ${r.durationMin} min</span></div></article>`;
+      <div class="between note" style="margin-top:8px"><span>Ask ${money(r.debit)} → bid ${money(r.exitDebit||0)}</span><span>${reason(r)} · ${r.durationMin} min</span></div>
+      ${pathChart(r)}</article>`;
   }).join("") : `<p class="empty">No closed trades.</p>`;
   return `<h2 class="page">Journal</h2>
     <div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b class="${k==="Profit/loss"?(total>=0?"call":"put"):""}">${v}</b></div>`).join("")}</div>
