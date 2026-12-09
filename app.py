@@ -331,7 +331,7 @@ def ret(closes, n):
     return closes[-1] / prev - 1 if prev > 0 else 0.0
 
 
-def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift, legs, debit, take_profit, n):
+def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift, legs, debit, take_profit, n, iv_decay=0.0):
     h = max(horizon_min, 1) / YEAR_MIN
     remain = max(t_exp - h, 1 / YEAR_MIN)
     path_sig = max(path_sig, 0.04)
@@ -344,7 +344,8 @@ def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift,
         value = 0.0
         for leg in legs:
             base = max(leg["iv"], 0.04)
-            sig = base * (spike_mult if spike else 1)
+            end_iv = max(0.04, base + iv_decay)
+            sig = end_iv * (spike_mult if spike else 1)
             anchor = bs_price(spot, leg["strike"], t_exp, base, leg["right"])
             nxt = bs_price(st, leg["strike"], remain, sig, leg["right"])
             theo = (leg["mid"] * nxt) / anchor if anchor > 0.02 else nxt
@@ -691,6 +692,12 @@ def vol_state(live_iv):
             spikes.append(point["min"])
     rv_now = rv[-1]["rv"] if rv else None
     today_iv = implied[-1]["atmIv"] if implied else live_iv
+    slope = 0.0
+    if len(implied) >= 3:
+        window = implied[-15:]
+        span = window[-1]["min"] - window[0]["min"]
+        if span >= 2:
+            slope = (window[-1]["atmIv"] - window[0]["atmIv"]) / span
     lift = (today_iv / avg_level - 1) if avg_ready and avg_level else 0.0
     flex = clamp(lift / 0.25, 0, 1) if lift > 0.02 else 0.0
     spike = bool(rv_now and ref_iv and rv_now > ref_iv * 1.5)
@@ -709,6 +716,7 @@ def vol_state(live_iv):
         "spike": spike,
         "flex": r3(flex),
         "lift": r3(lift),
+        "ivSlope": r3(slope),
         "rv": rv,
         "implied": implied,
         "impliedAvg": implied_avg,
@@ -825,7 +833,18 @@ def analyze(tape, weights=None, prior=None):
     rich = max(forecast - atm_iv, 0)
     cheapness = clamp(rich / max(atm_iv, 0.08), 0, 1)
     spike_mult = 1.12 + 0.18 * cheapness
+    open_min = max(0.0, 390.0 - float(to_close or 0)) if open_ else 390.0
+    slope = float(vol.get("ivSlope") or 0)
+    # Early cash session usually sells the overnight premium. Use that until the stored path says otherwise.
+    open_crush = -0.0008 if open_min < 20 else 0.0
+    used_slope = slope if abs(slope) > 1e-6 else open_crush
+    if open_min < 20 and slope > -0.0004:
+        used_slope = min(slope, open_crush)
     rng = random.Random((round(spot * 100) * 131 + tape["expiration"] // 60) & 0xFFFFFFFF)
+
+    def iv_decay_for(mins):
+        drop = used_slope * max(mins, 1)
+        return clamp(drop, -0.06, 0.04)
 
     def band_for(mins):
         forecast_move = forecast * math.sqrt(max(mins, 1) / YEAR_MIN)
@@ -870,7 +889,7 @@ def analyze(tape, weights=None, prior=None):
                 rng, spot, t_exp, duration, forecast, 0.05 * cheapness, spike_mult,
                 clamp(align, -1.2, 1.2) * 0.22,
                 [{"right": c["right"], "strike": c["strike"], "qty": 1, "iv": c["iv"], "mid": c["mid"], "half": half}],
-                ask, tp, 80,
+                ask, tp, 80, iv_decay_for(duration),
             )
             if picked is None or ev > picked["ev"]:
                 picked = {"duration": duration, "band": band, "tp": tp, "need": need, "ev": ev, "prob": prob, "theta": theta_drag, "bid": bid}
@@ -970,7 +989,7 @@ def analyze(tape, weights=None, prior=None):
                             {"right": "call", "strike": call["strike"], "qty": cq, "iv": call["iv"], "mid": call["mid"], "half": half_c},
                             {"right": "put", "strike": put["strike"], "qty": pq, "iv": put["iv"], "mid": put["mid"], "half": half_p},
                         ],
-                        debit, tp, 60,
+                        debit, tp, 60, iv_decay_for(duration),
                     )
                     structure = "straddle" if abs(call["strike"] - put["strike"]) < spot * 0.004 else "strangle"
                     residual = (call["residual"] + put["residual"]) / 2
@@ -2087,6 +2106,8 @@ def fill_sample(book, payload, tape):
         label = idea.get("label")
         if not label or label in held:
             continue
+        if float(idea.get("expectedReturn") or -9) < 0:
+            continue
         if float(idea.get("sellBid") or 0) + 1e-9 >= float(idea.get("takeProfit") or 0):
             continue
         duration = float(idea.get("durationMin") or 0)
@@ -2499,7 +2520,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-33", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-34", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2959,7 +2980,7 @@ function logicList(){
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
-      <li>A single is capped at 25 minutes because it is unhedged. A strangle or straddle is capped at 40 minutes, or the session cap, whichever is smaller. The session cap is the time left, between 8 and 60 minutes. It closes earlier if a later chain's bid is at the take-profit. Sample fill keeps 3 to 5 open and will not open a trade with under 50 minutes to the close, or if the hold would not finish with 20 minutes left.</li>
+      <li>Falling IV is allowed. The path decays each mark by the stored ATM slope over the hold, and by a typical open crush in the first 20 minutes if the stored path has not turned down yet. A trade is not filled if that decay leaves the expected return below zero.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
