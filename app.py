@@ -2499,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-31", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-32", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2679,7 +2679,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div>
       <p class="kicker">RAIL</p>
       <h1>SPX Unchained</h1>
-      <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
+      <p class="lede">Learning and development, optimisation via accumulated trade outcomes paired with modest, self-reflective, squid like personality disorders</p>
     </div>
     <div class="row">
       <button class="solid" id="scan">Scan now</button>
