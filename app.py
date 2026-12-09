@@ -2493,7 +2493,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-24", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-25", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -3237,7 +3237,6 @@ function bind(){
     b.disabled = true;
     const res = await fetch("/api/book/take", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: b.dataset.take})});
     if (res.ok) remember(await res.json());
-    if (!book.error) tab = "journal";
     paint();
   });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = async (e) => {
@@ -3270,7 +3269,6 @@ setInterval(() => { if (!busy) run(true); }, 60000);
 setInterval(() => {
   const age = document.getElementById("age");
   if (age && lastScan) age.textContent = ago(lastScan);
-  if (tab !== "journal") return;
   if (tab !== "journal") return;
   (book.rows || []).filter(r => r.status === "open").forEach(r => {
     const el = document.querySelector(`[data-left="${r.id}"]`);
