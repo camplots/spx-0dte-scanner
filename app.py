@@ -2723,6 +2723,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   #view { scroll-margin-top: 72px; }
   .jcard h3 { margin:0; font-size:18px; }
   .jcard .between { align-items:center; }
+  .jcard .stats { grid-template-columns:1fr 1fr !important; }
   .jcard .meta { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
   .jcard .meta p { margin:0; }
   .jcard form { display:grid; grid-template-columns:1fr; gap:8px; justify-items:center; margin-top:12px; }
