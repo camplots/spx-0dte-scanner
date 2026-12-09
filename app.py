@@ -2548,7 +2548,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-37", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-38", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -2726,6 +2726,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .jcard .meta p { margin:0; }
   .jcard form { display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:stretch; margin-top:12px; }
   .jcard form input, .jcard form button { width:100%; height:44px; }
+  .pop { position:fixed; inset:0; background:rgba(10,8,8,.62); z-index:20; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .pop .card { width:min(420px, 100%); }
 </style>
 </head>
 <body>
@@ -2748,6 +2750,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div id="pressure"></div>
 </div>
 <section id="view"></section>
+<div id="pop"></div>
 <script>
 const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learn"],["report","Report"]];
 const KEY = "rail-book-v1";
@@ -2816,7 +2819,32 @@ function unlock(){
   armed = true;
 }
 
-function chime(){
+let popq = [];
+function showTrade(row){
+  if (!row) return;
+  popq.push(row);
+  drawPop();
+}
+function drawPop(){
+  const box = $("pop");
+  if (!box) return;
+  const row = popq[0];
+  if (!row) { box.innerHTML = ""; return; }
+  const more = popq.length > 1 ? `<p class="note">${popq.length - 1} more</p>` : "";
+  box.innerHTML = `<div class="pop"><article class="card">
+    <p class="kicker">Trade placed</p>
+    <h2 style="margin:6px 0 10px">${row.label}</h2>
+    <div class="stats">
+      <div class="stat"><span>Paid (ask)</span><b>${money(row.debit)}</b></div>
+      <div class="stat"><span>Profit target</span><b class="call">${money(row.takeProfit)}</b></div>
+      <div class="stat"><span>Hold</span><b>${row.durationMin} min</b></div>
+      <div class="stat"><span>Expected</span><b>${pct(row.expectedReturn||0,1)}</b></div>
+    </div>
+    ${more}
+    <button class="solid" id="popok" type="button" style="margin-top:12px;width:100%">OK</button>
+  </article></div>`;
+  $("popok").onclick = () => { popq.shift(); drawPop(); };
+}
   if (!soundOn || !armed || !audio) return;
   const now = audio.currentTime;
   [[0,740],[0.16,988]].forEach(([t,f]) => {
@@ -2869,8 +2897,9 @@ async function run(force){
     const fresh = ids.filter(id => !seen.has(id));
     const hot = data.flow && data.flow.ready && data.flow.leading && data.flow.building;
     if (data.book && Array.isArray(data.book.rows)) remember(data.book);
-    const added = (book.rows||[]).some(r => r.status==="open" && !before.has(r.id));
-    if ((added || (seen.size && fresh.length) || (hot && !flowHot)) && data.features.marketOpen && soundOn) chime();
+    const addedRows = (book.rows||[]).filter(r => r.status==="open" && !before.has(r.id));
+    if (addedRows.length && data.features.marketOpen) addedRows.forEach(showTrade);
+    if ((addedRows.length || (seen.size && fresh.length) || (hot && !flowHot)) && data.features.marketOpen && soundOn) chime();
     flowHot = hot;
     seen = new Set(ids);
     scan = data;
