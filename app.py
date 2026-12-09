@@ -2307,7 +2307,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-14", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-15", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2352,7 +2352,9 @@ def api_take(body: dict = Body(...)):
     ideas = list(payload.get("watch") or []) + list(payload.get("ideas") or []) + list(payload.get("combos") or [])
     idea = next((row for row in ideas if str(row.get("id")) == wanted), None)
     book = load_book()
-    if not idea:
+    if any(row.get("label") == idea.get("label") and row.get("status") != "closed" for row in book["rows"]):
+        book["error"] = "That name is already open. It is on Journal."
+        return book
         book["error"] = "That name is not on the last scan. Scan again, then take it."
         return book
     sell = idea.get("sellBid")
@@ -2683,18 +2685,25 @@ function liveOpp(idea){
   return !(typeof idea.sellBid === "number" && idea.sellBid >= idea.takeProfit);
 }
 
+function held(){
+  return new Set((book.rows || []).filter(r => r.status !== "closed").map(r => r.label));
+}
+
 function card(idea, muted){
-  if (!liveOpp(idea)) return "";
+  if (!liveOpp(idea) || held().has(idea.label)) return "";
   const right = idea.legs[0] && idea.legs[0].right;
   const tone = muted ? "var(--line)" : idea.kind==="single" && right==="put" ? "var(--put)" : idea.kind==="single" ? "var(--call)" : "var(--accent)";
   return `<article class="card idea" style="opacity:${muted?0.8:1}">
     <div class="bar" style="background:${tone}"></div>
     <div class="body">
-      <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
+      <div class="between"><h3>${idea.label}</h3><p class="note">${muted?"Under hurdle":"Clears hurdle"}</p></div>
+      <div class="stats" style="margin-top:10px">
+        <div class="stat"><span>Pay</span><b>${money(idea.debit)}</b></div>
+        <div class="stat"><span>Bid now</span><b>${money(idea.sellBid)}</b></div>
+        <div class="stat"><span>Take profit</span><b class="call">${money(idea.takeProfit)}</b></div>
+        <div class="stat"><span>If target hits</span><b>${money((idea.takeProfit-idea.debit)*100)}</b></div>
+      </div>
       <p class="note">Hold ${idea.durationMin} min. ${idea.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
-      <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
-      <p class="muted" style="font-size:14px">${idea.thesis}</p>
-      <p class="note">This chain: pay ${money(idea.debit)} · bid ${money(idea.sellBid)} · sell target ${money(idea.takeProfit)}. $ per contract if the later chain reaches it ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
       <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
     </div></article>`;
 }
@@ -2743,9 +2752,10 @@ function logicList(){
 
 function trades(){
   const f = scan.features;
-  const ideas = scan.ideas.filter(liveOpp);
-  const combos = scan.combos.filter(liveOpp);
-  const watch = scan.watch.filter(liveOpp);
+  const open = held();
+  const ideas = scan.ideas.filter(i => liveOpp(i) && !open.has(i.label));
+  const combos = scan.combos.filter(i => liveOpp(i) && !open.has(i.label));
+  const watch = scan.watch.filter(i => liveOpp(i) && !open.has(i.label));
   const live = ideas.length + combos.length, best = watch[0];
   const hours = f.minutesToExpiry/60;
   let empty = "";
@@ -2911,12 +2921,33 @@ function chain(){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
-  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)}</p></div>
-    <p class="note">Hold ${r.durationMin} min. ${r.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
-    <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
-  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">The chain is read every minute. An open trade closes when that read's bid reaches the sell target. A locked result is not rewritten.</p>
+  const openHtml = open.length ? open.map(r => {
+    const now = r.liveMark;
+    const up = now==null ? null : (now - r.debit) * 100;
+    const tone = up==null ? "muted" : up>=0 ? "call" : "put";
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${up==null?"—":money(up)}</p></div>
+      <div class="stats" style="margin-top:10px">
+        <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
+        <div class="stat"><span>Current</span><b>${now==null?"—":money(now)}</b></div>
+        <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
+        <div class="stat"><span>$ up / down</span><b class="${tone}">${up==null?"—":money(up)}</b></div>
+      </div>
+      <p class="note">Hold ${r.durationMin} min. ${r.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
+      ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
+      <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
+  }).join("") : `<p class="empty">Nothing open. Take a name on Trades and it moves here.</p>`;
+  const closedHtml = closed.slice(0,30).map(r => {
+    const pnl = dollars(r.debit, r.realizedReturn||0);
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${pnl>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${money(pnl)}</p></div>
+      <div class="stats" style="margin-top:10px">
+        <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
+        <div class="stat"><span>Sold</span><b>${money(r.exitDebit||0)}</b></div>
+        <div class="stat"><span>Take profit</span><b>${money(r.takeProfit)}</b></div>
+        <div class="stat"><span>$ up / down</span><b class="${pnl>=0?"call":"put"}">${money(pnl)}</b></div>
+      </div>
+      <p class="note">${r.closeReason||"closed"}</p></article>`;
+  }).join("");
+  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. The next chain read updates the current bid. Dollars are per contract.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
