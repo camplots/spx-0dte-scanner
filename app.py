@@ -1638,34 +1638,39 @@ def load_book():
     return {"rows": rows[:400], "weights": weights, "discovered": discovered, "notes": notes[:40]}
 
 
-def _merge_rows(left, right):
+_BOOK_LOCK = threading.Lock()
+
+
+def _merge_rows(disk_rows, incoming_rows):
     by_id = {}
-    for row in list(left or []) + list(right or []):
+    for row in list(disk_rows or []):
+        if isinstance(row, dict) and row.get("id") and row.get("label"):
+            by_id[row["id"]] = row
+    for row in list(incoming_rows or []):
         if not isinstance(row, dict) or not row.get("id") or not row.get("label"):
             continue
         prev = by_id.get(row["id"])
-        if prev is None:
-            by_id[row["id"]] = row
+        if prev is not None and prev.get("status") == "closed":
             continue
-        if prev.get("status") == "closed":
-            continue
-        if row.get("status") == "closed":
-            by_id[row["id"]] = row
+        by_id[row["id"]] = row
     rows = list(by_id.values())
     rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
     return rows[:400]
 
 
 def save_book(book):
-    if not book.get("rows"):
-        current = load_book()
-        if current.get("rows"):
-            book = dict(book)
-            book["rows"] = current["rows"]
-    _BOOK.parent.mkdir(parents=True, exist_ok=True)
-    tmp = _BOOK.with_suffix(".tmp")
-    tmp.write_text(json.dumps(book))
-    tmp.replace(_BOOK)
+    with _BOOK_LOCK:
+        try:
+            current = json.loads(_BOOK.read_text())
+        except (OSError, json.JSONDecodeError):
+            current = {}
+        disk_rows = current.get("rows") if isinstance(current, dict) and isinstance(current.get("rows"), list) else []
+        out = dict(book)
+        out["rows"] = _merge_rows(disk_rows, book.get("rows"))
+        _BOOK.parent.mkdir(parents=True, exist_ok=True)
+        tmp = _BOOK.with_suffix(".tmp")
+        tmp.write_text(json.dumps(out))
+        tmp.replace(_BOOK)
 
 
 def _exit_bid(contracts, right, strike):
@@ -1744,6 +1749,7 @@ def mark_open(book, tape, session_open):
 
 
 def record_ideas(book, ideas, tape):
+    book = load_book()
     now = datetime.now(timezone.utc)
     wrote = False
     for idea in ideas:
@@ -1960,7 +1966,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-8"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-9"}
 
 
 @app.post("/api/book/merge")
