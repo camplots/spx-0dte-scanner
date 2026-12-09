@@ -2493,7 +2493,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-23", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-24", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2675,14 +2675,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
       <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
     </div>
     <div class="row">
-      <button class="ghost" id="sound">Sound on</button>
       <button class="solid" id="scan">Scan now</button>
     </div>
   </div>
 </header>
 <nav id="tabs"></nav>
 <div class="shelf" id="shelf">
-  <p class="note" id="note">Waiting on the chain</p>
+  <p class="note" id="note">Waiting on the chain <button class="ghost" id="sound" style="margin-left:8px;padding:2px 8px;font-size:11px">Sound on</button></p>
   <div class="stats" id="stats"></div>
   <div id="pressure"></div>
 </div>
@@ -2691,7 +2690,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
 const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learn"],["report","Report"]];
 const KEY = "rail-book-v1";
 const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
-let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
+let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false, lastScan = 0;
+let audio = null;
 let book = loadBook();
 const $ = (id) => document.getElementById(id);
 
@@ -2744,20 +2744,33 @@ function pct(n,d=2){ return (n*100).toFixed(d) + "%"; }
 function money(n){ const s = n<0?"-":""; return s + "$" + Math.abs(n).toFixed(2); }
 function dollars(debit, realized){ return realized * debit * 100; }
 
-function chime(){
+function unlock(){
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return;
-  const ctx = new Ctx();
-  const now = ctx.currentTime;
-  [[0,660],[0.12,880]].forEach(([t,f]) => {
-    const o = ctx.createOscillator(), g = ctx.createGain();
-    o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+  if (!audio) audio = new Ctx();
+  if (audio.state === "suspended") audio.resume();
+  armed = true;
+}
+
+function chime(){
+  if (!soundOn || !armed || !audio) return;
+  const now = audio.currentTime;
+  [[0,740],[0.16,988]].forEach(([t,f]) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = "sine";
+    o.frequency.value = f;
+    o.connect(g); g.connect(audio.destination);
     g.gain.setValueAtTime(0.0001, now+t);
-    g.gain.exponentialRampToValueAtTime(0.08, now+t+0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, now+t+0.22);
-    o.start(now+t); o.stop(now+t+0.24);
+    g.gain.exponentialRampToValueAtTime(0.22, now+t+0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now+t+0.28);
+    o.start(now+t); o.stop(now+t+0.3);
   });
-  setTimeout(() => ctx.close(), 800);
+}
+
+function ago(ms){
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s + "s ago";
+  return Math.floor(s/60) + "m " + (s%60) + "s ago";
 }
 
 function ingest(ideas){
@@ -2787,15 +2800,17 @@ async function run(force){
     try { data = await res.json(); }
     catch { data = { error: res.status === 429 ? "CBOE delayed data is being used. Showing the stored chain if one is already loaded. The journal was not touched." : "Scan failed (" + res.status + ")" }; }
     if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
+    const before = new Set((book.rows||[]).filter(r => r.status==="open").map(r => r.id));
     const ids = [...data.ideas, ...data.combos].map(i => i.id);
     const fresh = ids.filter(id => !seen.has(id));
     const hot = data.flow && data.flow.ready && data.flow.leading && data.flow.building;
-    if (seen.size && fresh.length && data.features.marketOpen && soundOn && armed) chime();
-    else if (hot && !flowHot && data.features.marketOpen && soundOn && armed) chime();
+    if (data.book && Array.isArray(data.book.rows)) remember(data.book);
+    const added = (book.rows||[]).some(r => r.status==="open" && !before.has(r.id));
+    if ((added || (seen.size && fresh.length) || (hot && !flowHot)) && data.features.marketOpen && soundOn) chime();
     flowHot = hot;
     seen = new Set(ids);
-    if (data.book && Array.isArray(data.book.rows)) remember(data.book);
     scan = data;
+    lastScan = Date.now();
   } catch (err) {
     scan = scan || null;
     $("note").textContent = err.message || "Scan failed";
@@ -2806,7 +2821,6 @@ function paint(){
   const f = scan && scan.features;
   $("scan").textContent = busy ? "Reading chain…" : "Scan now";
   $("scan").disabled = busy;
-  $("sound").textContent = "Sound " + (soundOn ? "on" : "off");
   $("tabs").innerHTML = TABS.map(([id,label]) => `<button type="button" class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
   const board = tab === "trades";
   $("shelf").style.display = board ? "" : "none";
@@ -2820,10 +2834,11 @@ function paint(){
   $("pressure").innerHTML = board ? pressure() + ofiCard() : "";
   if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
-    const base = "Chain as of " + when + ". The next read replaces these prices.";
-    $("note").textContent = scan.notice ? scan.notice : base;
+    const age = lastScan ? ` Last scan <span id="age">${ago(lastScan)}</span>.` : "";
+    const base = "Chain as of " + when + "." + age;
+    $("note").innerHTML = (scan.notice ? scan.notice : base) + ` <button class="ghost" id="sound" style="margin-left:8px;padding:2px 8px;font-size:11px">Sound ${soundOn?"on":"off"}</button>`;
   } else {
-    $("note").textContent = "";
+    $("note").innerHTML = `<button class="ghost" id="sound" style="padding:2px 8px;font-size:11px">Sound ${soundOn?"on":"off"}</button>`;
   }
   const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
   const needsScan = tab === "trades" || tab === "chain";
@@ -3239,13 +3254,23 @@ function bind(){
     if (res.ok) remember(await res.json());
     paint();
   };
+  const soundBtn = $("sound");
+  if (soundBtn) soundBtn.onclick = (e) => {
+    e.stopPropagation();
+    unlock();
+    soundOn = !soundOn;
+    if (soundOn) chime();
+    paint();
+  };
 }
 
-$("sound").onclick = () => { soundOn = !soundOn; paint(); };
-$("scan").onclick = () => run(true);
-document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
+$("scan").onclick = () => { unlock(); run(true); };
+document.body.addEventListener("pointerdown", unlock, {once:false});
 setInterval(() => { if (!busy) run(true); }, 60000);
 setInterval(() => {
+  const age = document.getElementById("age");
+  if (age && lastScan) age.textContent = ago(lastScan);
+  if (tab !== "journal") return;
   if (tab !== "journal") return;
   (book.rows || []).filter(r => r.status === "open").forEach(r => {
     const el = document.querySelector(`[data-left="${r.id}"]`);
