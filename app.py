@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+import os
 import random
 import threading
 import time
@@ -23,6 +25,7 @@ from fastapi.responses import HTMLResponse, JSONResponse
 @asynccontextmanager
 async def _lifespan(_app):
     try:
+        _pull_store()
         _start_iv_recorder()
     except Exception:
         pass
@@ -589,6 +592,7 @@ def record_spx_minutes(stamps, closes):
     rows.sort(key=lambda row: row["t"])
     _SPX_FILE.parent.mkdir(parents=True, exist_ok=True)
     _SPX_FILE.write_text(json.dumps(rows[-8000:]))
+    _gh_write("data/spx_minutes.json", _SPX_FILE.read_text(), "Save SPX minutes")
 
 
 def _spx_minute_rows():
@@ -1672,6 +1676,7 @@ def record_iv_minute(tape):
     })
     _IV_FILE.parent.mkdir(parents=True, exist_ok=True)
     _IV_FILE.write_text(json.dumps(bars[-5000:]))
+    _gh_write("data/iv_minutes.json", _IV_FILE.read_text(), "Save IV minutes")
 
 
 def iv_session_plot():
@@ -1863,6 +1868,87 @@ def _merge_rows(disk_rows, incoming_rows):
     return rows[:400]
 
 
+_GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+_GH_REPO = os.environ.get("GITHUB_REPO", "camplots/spx-0dte-scanner").strip()
+_GH_BRANCH = os.environ.get("GITHUB_DATA_BRANCH", "data").strip() or "data"
+_GH_SHA = {}
+
+
+def _gh_request(method, path, payload=None):
+    if not _GH_TOKEN:
+        return None
+    url = "https://api.github.com/repos/" + _GH_REPO + path
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + _GH_TOKEN,
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "rail",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            raw = res.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        return None
+    except Exception:
+        return None
+
+
+def _gh_read(path):
+    doc = _gh_request("GET", "/contents/" + path + "?ref=" + urllib.parse.quote(_GH_BRANCH))
+    if not isinstance(doc, dict) or not doc.get("content"):
+        return None
+    _GH_SHA[path] = doc.get("sha")
+    try:
+        return base64.b64decode(doc["content"]).decode()
+    except Exception:
+        return None
+
+
+def _gh_write(path, text, message):
+    if not _GH_TOKEN:
+        return False
+    body = {
+        "message": message,
+        "content": base64.b64encode(text.encode()).decode(),
+        "branch": _GH_BRANCH,
+    }
+    if path in _GH_SHA and _GH_SHA[path]:
+        body["sha"] = _GH_SHA[path]
+    else:
+        current = _gh_request("GET", "/contents/" + path + "?ref=" + urllib.parse.quote(_GH_BRANCH))
+        if isinstance(current, dict) and current.get("sha"):
+            body["sha"] = current["sha"]
+    doc = _gh_request("PUT", "/contents/" + path, body)
+    if isinstance(doc, dict) and (doc.get("content") or {}).get("sha"):
+        _GH_SHA[path] = doc["content"]["sha"]
+        return True
+    return False
+
+
+def _pull_store():
+    if not _GH_TOKEN:
+        return
+    for path, local in (("data/book.json", _BOOK), ("data/iv_minutes.json", _IV_FILE), ("data/spx_minutes.json", _SPX_FILE)):
+        text = _gh_read(path)
+        if not text:
+            continue
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text(text)
+
+
 def save_book(book):
     with _BOOK_LOCK:
         try:
@@ -1876,6 +1962,8 @@ def save_book(book):
         tmp = _BOOK.with_suffix(".tmp")
         tmp.write_text(json.dumps(out))
         tmp.replace(_BOOK)
+        text = _BOOK.read_text()
+    _gh_write("data/book.json", text, "Save book")
 
 
 def _exit_bid(contracts, right, strike):
@@ -2219,7 +2307,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-12"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-14", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2288,6 +2376,16 @@ def api_take(body: dict = Body(...)):
 @app.post("/api/book/refit")
 def api_refit():
     return refit_book(load_book())
+
+
+@app.post("/api/scan")
+def api_scan_post(body: dict = Body(default={})):
+    rows = body.get("rows") if isinstance(body, dict) and isinstance(body.get("rows"), list) else []
+    if rows:
+        book = load_book()
+        book["rows"] = _merge_rows(book.get("rows"), rows)
+        save_book(book)
+    return api_scan(int((body or {}).get("fresh") or 0))
 
 
 @app.get("/api/scan")
@@ -2492,7 +2590,11 @@ function ingest(ideas){
 async function run(force){
   busy = true; paint();
   try {
-    const res = await fetch("/api/scan" + (force ? "?fresh=1" : ""));
+    const res = await fetch("/api/scan", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({fresh: force ? 1 : 0, rows: (book && book.rows) || []})
+    });
     let data = {};
     try { data = await res.json(); }
     catch { data = { error: res.status === 429 ? "CBOE delayed data is being used. Showing the stored chain if one is already loaded. The journal was not touched." : "Scan failed (" + res.status + ")" }; }
@@ -2901,17 +3003,18 @@ $("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
 setInterval(() => { if (!busy) run(true); }, 60000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(async data => {
-  if (!data || !Array.isArray(data.rows)) return;
-  const serverIds = new Set(data.rows.map(r => r.id));
-  remember(data);
-  const missing = (book.rows || []).filter(r => !serverIds.has(r.id));
-  if (missing.length) {
+  const local = loadBook();
+  if ((local.rows || []).length) book = local;
+  if (data && Array.isArray(data.rows)) remember(data);
+  const have = new Set(((data && data.rows) || []).map(r => r.id));
+  const missing = (book.rows || []).filter(r => !have.has(r.id));
+  if ((book.rows || []).length && (missing.length || !(data && data.rows && data.rows.length))) {
     const res = await fetch("/api/book/merge", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({rows: book.rows})});
     if (res.ok) remember(await res.json());
   }
   if (!busy) paint();
-}).catch(() => {});
-run(true);
+  run(true);
+}).catch(() => run(true));
 </script>
 </body>
 </html>
