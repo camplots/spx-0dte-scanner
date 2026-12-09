@@ -2493,7 +2493,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-26", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-27", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2901,7 +2901,7 @@ function card(idea, muted){
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Pay (ask)</span><b>${money(idea.debit)}</b></div>
         <div class="stat"><span>Bid (sell)</span><b>${money(idea.sellBid)}</b></div>
-        <div class="stat"><span>Take profit</span><b class="call">${money(idea.takeProfit)}</b></div>
+        <div class="stat"><span>Profit target</span><b class="call">${money(idea.takeProfit)}</b></div>
         <div class="stat"><span>If target hits</span><b>${money((idea.takeProfit-idea.debit)*100)}</b></div>
       </div>
         <div class="stat"><span>Hold</span><b>${idea.durationMin} min</b></div>
@@ -3155,13 +3155,13 @@ function journal(){
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Bid (sell)</span><b>${now==null?"—":money(now)}</b></div>
-        <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
+        <div class="stat"><span>Profit target</span><b class="call">${money(r.takeProfit)}</b></div>
         <div class="stat"><span>Profit/loss</span><b class="${tone}">${n==null?"—":money(n)}</b></div>
       </div>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
-      <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
+      <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Close at</label><input value="${now==null?"":now}" inputmode="decimal"/><button class="solid" type="submit">Close Position</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open.</p>`;
   const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : "Closed";
   const closedHtml = closed.length ? closed.slice(0,40).map(r => {
