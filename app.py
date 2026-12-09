@@ -2201,10 +2201,12 @@ def record_ideas(book, ideas, tape):
             "entryQuote": str(tape.get("quoteTime") or tape.get("asOf") or ""),
             "order": {
                 "venue": "paper",
-                "state": "working_entry",
+                "state": "filled",
                 "entryLimit": idea.get("debit"),
-                "entryWaitMin": 3 if idea.get("kind") in ("strangle", "straddle") else 2,
+                "fillAsk": idea.get("debit"),
+                "filledAt": now.isoformat(),
                 "exit": "legs",
+                "note": "Filled at the ask.",
             },
         })
         wrote = True
@@ -2245,47 +2247,10 @@ def manage_orders(book, tape):
             opened = opened.replace(tzinfo=timezone.utc)
         elapsed = (now - opened).total_seconds() / 60.0
         if order.get("state") == "working_entry":
-            asks = []
-            for leg in row.get("legs") or []:
-                ask = _quote_side(contracts, leg.get("right"), leg.get("strike"), "ask")
-                if ask is None:
-                    asks = None
-                    break
-                asks.append(ask * float(leg.get("qty") or 1))
-            if asks is None:
-                order["note"] = "No ask. Entry limit stays."
-            else:
-                ask_now = round(sum(asks), 2)
-                limit = float(order.get("entryLimit") or row.get("debit") or 0)
-                if ask_now <= limit + 1e-9:
-                    order["state"] = "filled"
-                    order["filledAt"] = now.isoformat()
-                    order["fillAsk"] = ask_now
-                    order["note"] = "Filled at the ask. Exit will sell each option on its own."
-                    shares = []
-                    for leg in row.get("legs") or []:
-                        ask = _quote_side(contracts, leg.get("right"), leg.get("strike"), "ask") or 0
-                        shares.append(ask * float(leg.get("qty") or 1))
-                    total = sum(shares) or 1
-                    target = float(row.get("takeProfit") or ask_now)
-                    order["exitLegs"] = []
-                    for leg, share in zip(row.get("legs") or [], shares):
-                        order["exitLegs"].append({
-                            "right": leg.get("right"),
-                            "strike": leg.get("strike"),
-                            "qty": leg.get("qty") or 1,
-                            "limit": round(target * share / total, 2),
-                            "state": "working",
-                        })
-                elif elapsed >= float(order.get("entryWaitMin") or 3):
-                    order["state"] = "cancelled"
-                    order["note"] = "Entry limit was not filled. Cancelled. Not a trade."
-                    row["status"] = "cancelled"
-                    row["closeReason"] = "unfilled"
-                    row["closedTs"] = now.isoformat()
-                    row["exitDebit"] = None
-                    row["realizedReturn"] = None
-                    row["profitLoss"] = None
+            order["state"] = "filled"
+            order["filledAt"] = now.isoformat()
+            order["fillAsk"] = float(row.get("debit") or 0)
+            order["note"] = "Filled at the ask. A taken trade is not a limit."
             changed = True
         elif order.get("state") == "filled":
             due = elapsed >= float(row.get("durationMin") or 0)
@@ -2551,7 +2516,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-41", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-42", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
