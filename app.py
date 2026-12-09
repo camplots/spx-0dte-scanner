@@ -1947,7 +1947,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-4"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-5"}
 
 
 @app.get("/api/book")
@@ -2253,7 +2253,12 @@ function pressure(){
     <div style="display:grid;gap:4px;margin-top:8px">${strikes}</div></div>`;
 }
 
+function liveOpp(idea){
+  return !(typeof idea.sellBid === "number" && idea.sellBid >= idea.takeProfit);
+}
+
 function card(idea, muted){
+  if (!liveOpp(idea)) return "";
   const right = idea.legs[0] && idea.legs[0].right;
   const tone = muted ? "var(--line)" : idea.kind==="single" && right==="put" ? "var(--put)" : idea.kind==="single" ? "var(--call)" : "var(--accent)";
   return `<article class="card idea" style="opacity:${muted?0.8:1}">
@@ -2262,13 +2267,13 @@ function card(idea, muted){
       <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
       <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · ${idea.durationMin} min · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
       <p class="muted" style="font-size:14px">${idea.thesis}</p>
-      <p class="note">$ per contract if target hits ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
-      ${muted ? `<button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>` : ""}
+      <p class="note">Bid ${money(idea.sellBid)} is under the sell target ${money(idea.takeProfit)}. $ per contract if that target hits ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
+      <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
     </div></article>`;
 }
 
 function rail(){
-  const f = scan.features, ideas = [...scan.ideas, ...scan.combos, ...scan.watch];
+  const f = scan.features, ideas = [...scan.ideas, ...scan.combos, ...scan.watch].filter(liveOpp);
   const band = f.expectedMove30;
   const pad = Math.max(f.spot * Math.max(band*3, 0.012), 1);
   const lo = f.spot - pad, hi = f.spot + pad;
@@ -2310,7 +2315,11 @@ function logicList(){
 }
 
 function trades(){
-  const f = scan.features, live = scan.ideas.length + scan.combos.length, best = scan.watch[0];
+  const f = scan.features;
+  const ideas = scan.ideas.filter(liveOpp);
+  const combos = scan.combos.filter(liveOpp);
+  const watch = scan.watch.filter(liveOpp);
+  const live = ideas.length + combos.length, best = watch[0];
   const hours = f.minutesToExpiry/60;
   let empty = "";
   if (!live) {
@@ -2322,11 +2331,11 @@ function trades(){
   return `<div class="layout"><div style="display:grid;gap:12px">
     ${book.error ? `<p class="empty">${book.error}</p>` : ""}
     ${rail()}${empty}
-    ${scan.ideas.map(i => card(i,false)).join("")}
-    ${scan.combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
-    ${scan.combos.map(i => card(i,false)).join("")}
-    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">These stay off the automatic book. Take it to record what you pay and the price you plan to sell at. The next chain's bid is checked against that sell target until it locks. A locked result is not rewritten.</p>` : ""}
-    ${scan.watch.map(i => card(i,true)).join("")}
+    ${ideas.map(i => card(i,false)).join("")}
+    ${combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
+    ${combos.map(i => card(i,false)).join("")}
+    ${watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">Still a live buy: the bid is under the sell target. Take it to record the purchase. It is not a trade if the bid is already there, and those are not listed.</p>` : ""}
+    ${watch.map(i => card(i,true)).join("")}
   </div></div>${logicList()}`;
 }
 
