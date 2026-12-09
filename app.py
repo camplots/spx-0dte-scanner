@@ -824,6 +824,7 @@ def analyze(tape, weights=None, prior=None):
         "ivLift": vol["lift"],
         "ivFlex": flex,
         "rvSpike": spike_now,
+        "crush": crush,
     }
 
     scale = 10.0 if spot > 2000 else 1.0
@@ -835,16 +836,21 @@ def analyze(tape, weights=None, prior=None):
     spike_mult = 1.12 + 0.18 * cheapness
     open_min = max(0.0, 390.0 - float(to_close or 0)) if open_ else 390.0
     slope = float(vol.get("ivSlope") or 0)
-    # Early cash session usually sells the overnight premium. Use that until the stored path says otherwise.
-    open_crush = -0.0008 if open_min < 20 else 0.0
-    used_slope = slope if abs(slope) > 1e-6 else open_crush
-    if open_min < 20 and slope > -0.0004:
-        used_slope = min(slope, open_crush)
+    # Predictable sharp drops, not the slow session drift.
+    # Open: overnight premium is sold in the first 20 minutes, about 1.8 vol points.
+    # Close: a same-day expiry usually gives back IV in the last 30 minutes, about 1.2.
+    open_left = max(0.0, 20.0 - open_min)
+    close_left = max(0.0, 30.0 - float(to_close or 0)) if same_day else 0.0
+    crush = "open" if open_left > 0 else "close" if close_left > 0 else ""
     rng = random.Random((round(spot * 100) * 131 + tape["expiration"] // 60) & 0xFFFFFFFF)
 
     def iv_decay_for(mins):
-        drop = used_slope * max(mins, 1)
-        return clamp(drop, -0.06, 0.04)
+        hold = max(mins, 1)
+        drift = slope * hold
+        open_hit = 0.018 * min(hold, open_left) / 20.0 if open_left else 0.0
+        close_hit = 0.012 * min(hold, close_left) / 30.0 if close_left else 0.0
+        steep = min(0.0, slope) * hold if slope < -0.001 else 0.0
+        return clamp(drift - open_hit - close_hit + steep, -0.08, 0.04)
 
     def band_for(mins):
         forecast_move = forecast * math.sqrt(max(mins, 1) / YEAR_MIN)
@@ -2520,7 +2526,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-34", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-35", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2980,7 +2986,7 @@ function logicList(){
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
-      <li>Falling IV is allowed. The path decays each mark by the stored ATM slope over the hold, and by a typical open crush in the first 20 minutes if the stored path has not turned down yet. A trade is not filled if that decay leaves the expected return below zero.</li>
+      <li>IV drifts down through a session. That drift is the stored slope. Two drops are larger and on the clock: the first 20 minutes, when the overnight premium is sold, and the last 30 minutes of a same-day expiry. A hold that overlaps either window is repriced with that drop in it. A trade can still be taken. It is not filled if the drop leaves expected return below zero.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
