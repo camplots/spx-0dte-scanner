@@ -1163,76 +1163,118 @@ def _fallback(notice):
     return _from_tape(tape, notice)
 
 
+def _cboe_json(url):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": _UA,
+            "Accept": "application/json,text/plain,*/*",
+            "Referer": "https://www.cboe.com/",
+            "Origin": "https://www.cboe.com",
+        },
+    )
+    with urllib.request.urlopen(req, timeout=25) as res:
+        return json.loads(res.read())
+
+
+def _front_expiry_code(codes):
+    now = datetime.now(ET)
+    today = now.strftime("%y%m%d")
+    after_close = now.hour > 16 or (now.hour == 16 and now.minute >= 15)
+    ordered = sorted(code for code in codes if code.isdigit() and len(code) == 6)
+    for code in ordered:
+        if after_close and code > today:
+            return code
+        if not after_close and code >= today:
+            return code
+    return ordered[-1] if ordered else None
+
+
 def load_tape():
-    """CBOE delayed SPX chain (always attempted, even outside cash session). Falls back to bundled only on fetch failure."""
-    url = "https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json"
+    """CBOE delayed SPX chain for the nearest expiry, plus the real SPX minute bars."""
     try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": _UA,
-                "Accept": "application/json,text/plain,*/*",
-                "Referer": "https://www.cboe.com/",
-                "Origin": "https://www.cboe.com",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=20) as res:
-            data = json.loads(res.read())
+        data = _cboe_json("https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json")
         payload = data.get("data") or {}
         spot = float(payload.get("current_price") or 0)
         options = payload.get("options") or []
-        contracts = []
-        expiry_ts = None
+        codes = set()
+        parsed = []
         for opt in options:
-            try:
-                symbol = str(opt.get("option") or "")
-                if len(symbol) < 15:
-                    continue
-                tail = symbol[-15:]
-                right_char = tail[6]
-                if right_char not in ("C", "P"):
-                    continue
-                strike = int(tail[7:]) / 1000.0
-                bid = float(opt.get("bid") or 0)
-                ask = float(opt.get("ask") or 0)
-                last_px = float(opt.get("last_trade_price") or 0)
-                mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last_px
-                iv = float(opt.get("iv") or 0)
-                if mid <= 0.02 or iv <= 0.01 or iv > 3.0 or strike <= 0:
-                    continue
-                contracts.append({
-                    "strike": strike,
-                    "right": "call" if right_char == "C" else "put",
-                    "bid": bid or mid,
-                    "ask": ask or mid,
-                    "last": last_px,
-                    "iv": iv,
-                    "volume": float(opt.get("volume") or 0),
-                    "openInterest": float(opt.get("open_interest") or 0),
-                })
-                if expiry_ts is None:
-                    try:
-                        exp = datetime.strptime("20" + tail[:6], "%Y%m%d").replace(tzinfo=timezone.utc)
-                        expiry_ts = int(exp.timestamp())
-                    except Exception:
-                        pass
-            except Exception:
+            symbol = str(opt.get("option") or "")
+            if len(symbol) < 15:
                 continue
-        if spot > 0 and len(contracts) >= 20:
+            tail = symbol[-15:]
+            code, right_char, strike_raw = tail[:6], tail[6], tail[7:]
+            if right_char not in ("C", "P") or not code.isdigit():
+                continue
+            codes.add(code)
+            parsed.append((code, right_char, strike_raw, opt))
+        chosen = _front_expiry_code(codes)
+        contracts = []
+        for code, right_char, strike_raw, opt in parsed:
+            if code != chosen:
+                continue
+            strike = int(strike_raw) / 1000.0
+            if strike <= 0 or abs(strike - spot) / spot > 0.04:
+                continue
+            bid = float(opt.get("bid") or 0)
+            ask = float(opt.get("ask") or 0)
+            last_px = float(opt.get("last_trade_price") or 0)
+            mid = (bid + ask) / 2 if bid > 0 and ask > 0 else last_px
+            iv = float(opt.get("iv") or 0)
+            if mid <= 0.05 or not (0.02 < iv < 3.0):
+                continue
+            contracts.append({
+                "strike": strike,
+                "right": "call" if right_char == "C" else "put",
+                "bid": bid or mid,
+                "ask": ask or mid,
+                "last": last_px,
+                "iv": iv,
+                "volume": float(opt.get("volume") or 0),
+                "openInterest": float(opt.get("open_interest") or 0),
+                "quoted": bid > 0 and ask > 0,
+            })
+        closes, volumes, stamps = [], [], []
+        try:
+            chart = _cboe_json("https://cdn.cboe.com/api/global/delayed_quotes/charts/intraday/_SPX.json")
+            for row in chart.get("data") or []:
+                price = (row.get("price") or {}).get("close")
+                if not isinstance(price, (int, float)) or price <= 0:
+                    continue
+                closes.append(float(price))
+                vol = row.get("volume") or 0
+                if isinstance(vol, dict):
+                    vol = vol.get("total_options_volume") or 0
+                volumes.append(float(vol or 0))
+                text = str(row.get("datetime") or "")
+                try:
+                    dt = datetime.fromisoformat(text).replace(tzinfo=ET)
+                    stamps.append(int(dt.timestamp()))
+                except ValueError:
+                    stamps.append(0)
+            if stamps and any(stamps):
+                record_spy_minutes(stamps, closes)
+        except Exception:
+            pass
+        if spot > 0 and len(contracts) >= 20 and chosen:
+            exp = datetime.strptime("20" + chosen, "%Y%m%d").replace(hour=21, tzinfo=timezone.utc)
             return {
                 "spot": spot,
-                "closes": [spot] * 30,
-                "volumes": [0.0] * 30,
-                "expiration": expiry_ts or int(datetime.now(timezone.utc).timestamp()) + 3600,
+                "closes": closes or [spot],
+                "volumes": volumes or [0.0],
+                "expiration": int(exp.timestamp()),
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
                 "source": "cboe-delayed",
+                "expiryCode": chosen,
             }
     except Exception:
         pass
-    # Hard fallback so the app always has data
     bundled = _bundled_tape()
     if bundled:
+        bundled = dict(bundled)
+        bundled["source"] = "stored-spy"
         return bundled
     raise RuntimeError("No CBOE data and no bundled fallback")
 
@@ -1381,9 +1423,14 @@ def scan_payload():
         payload["flow"].pop("holdPrior", None)
         payload["source"] = tape.get("source", "cboe-delayed")
         payload["contractCount"] = len(tape["contracts"])
-        payload["notice"] = ""
-        payload["live"] = True
-        record_iv_minute(tape)
+        payload["live"] = payload["source"] == "cboe-delayed"
+        if payload["live"] and payload["features"].get("marketOpen"):
+            payload["notice"] = ""
+            record_iv_minute(tape)
+        elif payload["live"]:
+            payload["notice"] = "Cash session is closed. This is the delayed CBOE SPX chain and yesterday's real minute bars, read just now."
+        else:
+            payload["notice"] = "CBOE did not return a chain. Showing the stored chain."
         _remember(payload)
         _COOL["until"] = 0.0
         return payload
