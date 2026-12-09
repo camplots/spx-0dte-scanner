@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SPX front-expiry desk. Long premium only. Positive expectancy or it is not a trade."""
+"""SPX Unchained. Long premium only. Positive expectancy or it is not a trade."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ async def _lifespan(_app):
     yield
 
 
-app = FastAPI(title="SPX 0DTE Desk", lifespan=_lifespan)
+app = FastAPI(title="SPX Unchained", lifespan=_lifespan)
 
 YEAR_MIN = 365.25 * 24 * 60
 ET = ZoneInfo("America/New_York")
@@ -2499,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-28", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-29", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2608,7 +2608,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SPX front-expiry desk</title>
+<title>SPX Unchained</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
@@ -2677,7 +2677,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="between">
     <div>
       <p class="kicker">RAIL</p>
-      <h1>SPX front-expiry desk</h1>
+      <h1>SPX Unchained</h1>
       <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
     </div>
     <div class="row">
