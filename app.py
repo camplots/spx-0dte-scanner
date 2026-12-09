@@ -656,8 +656,8 @@ def vol_state(live_iv):
     implied = []
     if latest in iv_by:
         implied = [{"min": row["min"], "atmIv": row["atmIv"]} for row in sorted(iv_by[latest], key=lambda row: row["min"])]
-    prior = [day for day in sorted(iv_by) if day < latest and len(iv_by[day]) >= 30]
-    ref_days = prior[-3:]
+    complete = [day for day in sorted(iv_by) if len(iv_by[day]) >= 30]
+    ref_days = complete[-2:]
     avg_ready = len(ref_days) >= 2
     implied_avg = []
     avg_level = None
@@ -674,7 +674,7 @@ def vol_state(live_iv):
                 if hit is not None:
                     found.append(hit)
             if len(found) == len(ref_days):
-                implied_avg.append({"min": minute, "atmIv": r3(sum(found) / 3)})
+                implied_avg.append({"min": minute, "atmIv": r3(sum(found) / len(found))})
     ref_iv = avg_level if avg_ready and avg_level else live_iv
     spikes = []
     for point in rv:
@@ -691,7 +691,7 @@ def vol_state(live_iv):
     flex = clamp(lift / 0.25, 0, 1) if lift > 0.02 else 0.0
     spike = bool(rv_now and ref_iv and rv_now > ref_iv * 1.5)
     if avg_ready:
-        note = f"Realized is the 5-minute range of the SPX tape, on the same scale as the chain IV. Dashed is the average implied vol of {', '.join(ref_days)}, only at minutes all three were stored. A spike is realized more than 1.5× that average."
+        note = f"Realized is the 5-minute range of the SPX tape, on the same scale as the chain IV. Dashed is the average implied vol of {', '.join(ref_days)}, only at minutes those sessions were stored. A spike is realized more than 1.5× that average."
     else:
         note = "Realized is the 5-minute range of stored SPX minute bars. The flat line is the chain's ATM IV at the last read. The day's implied path and the 3-session average are drawn only from minutes this desk has stored. A spike is realized more than 1.5× that implied reference."
     return {
@@ -1700,8 +1700,8 @@ def iv_session_plot():
     days = sorted(by_day)
     latest = days[-1]
     points = sorted(by_day[latest], key=lambda row: row["min"])
-    prior = [day for day in days[:-1] if len(by_day[day]) >= 30]
-    ref_days = prior[-3:]
+    complete = [day for day in days if len(by_day[day]) >= 30]
+    ref_days = complete[-2:]
     reference = []
     if len(ref_days) >= 2:
         for minute in range(391):
@@ -1711,7 +1711,7 @@ def iv_session_plot():
                 if hit is not None:
                     found.append(hit)
             if len(found) == len(ref_days):
-                reference.append({"min": minute, "atmIv": round(sum(found) / 3, 4)})
+                reference.append({"min": minute, "atmIv": round(sum(found) / len(found), 4)})
     if len(ref_days) >= 2:
         note = "Solid lines are this session's stored call, put, and ATM IV from the chain. Dashed is the average ATM IV of " + ", ".join(ref_days) + ", and only at minutes those sessions actually recorded."
     else:
