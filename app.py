@@ -1820,6 +1820,17 @@ def _empty_book():
     return {"rows": [], "weights": {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}, "discovered": {}, "notes": []}
 
 
+def _qualifies(row):
+    if not isinstance(row, dict):
+        return False
+    if row.get("sample") or row.get("closeReason") == "unfilled" or row.get("status") == "cancelled":
+        return False
+    try:
+        return float(row.get("expectedReturn") or -9) >= 0.04
+    except (TypeError, ValueError):
+        return False
+
+
 def load_book():
     try:
         data = json.loads(_BOOK.read_text())
@@ -1827,7 +1838,7 @@ def load_book():
         data = {}
     if not isinstance(data, dict):
         data = {}
-    rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+    rows = [row for row in (data.get("rows") if isinstance(data.get("rows"), list) else []) if _qualifies(row)]
     notes = data.get("notes") if isinstance(data.get("notes"), list) else []
     weights = {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}
     raw = data.get("weights") if isinstance(data.get("weights"), dict) else {}
@@ -1894,7 +1905,7 @@ def _merge_rows(disk_rows, incoming_rows):
             continue
         prev = by_id.get(row["id"])
         by_id[row["id"]] = row if prev is None else _keep_entry(prev, row)
-    rows = list(by_id.values())
+    rows = [row for row in by_id.values() if _qualifies(row)]
     rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
     return rows[:400]
 
@@ -2089,45 +2100,7 @@ def mark_open(book, tape, session_open):
 
 
 def fill_sample(book, payload, tape):
-    """Keep up to 10 open. Take the strongest that still pay after the gates."""
-    features = payload.get("features") or {}
-    if not features.get("marketOpen"):
-        return book
-    to_close = features.get("minutesToClose")
-    if to_close is None or float(to_close) < 50:
-        payload["notice"] = (payload.get("notice") or "").rstrip() + " Sample fill is off: under 50 minutes to the close."
-        return book
-    book = load_book()
-    open_rows = [row for row in book["rows"] if row.get("status") != "closed"]
-    if len(open_rows) >= 10:
-        return book
-    need = 10 - len(open_rows)
-    held = {row.get("label") for row in open_rows}
-    pool = list(payload.get("ideas") or []) + list(payload.get("combos") or []) + list(payload.get("watch") or [])
-    pool.sort(key=lambda idea: (float(idea.get("score") or -9), float(idea.get("expectedReturn") or -9)), reverse=True)
-    chosen = []
-    for idea in pool:
-        if len(chosen) >= need:
-            break
-        label = idea.get("label")
-        if label in held or any(_too_close(idea, have) for have in list(open_rows) + chosen):
-            continue
-        if float(idea.get("expectedReturn") or -9) < 0:
-            continue
-        if float(idea.get("sellBid") or 0) + 1e-9 >= float(idea.get("takeProfit") or 0):
-            continue
-        duration = float(idea.get("durationMin") or 0)
-        if float(to_close) < duration + 20:
-            continue
-        idea = dict(idea)
-        idea["manual"] = True
-        idea["sample"] = True
-        chosen.append(idea)
-        held.add(label)
-    if chosen:
-        record_ideas(book, chosen, tape)
-        payload["notice"] = (payload.get("notice") or "").rstrip() + f" Took the strongest {len(chosen)}. Cap is 10 open."
-    return load_book()
+    return book
 
 
 def _too_close(left, right, tol=15):
@@ -2156,7 +2129,7 @@ def record_ideas(book, ideas, tape):
     wrote = False
     for idea in ideas:
         label = idea.get("label")
-        if not label:
+        if not label or float(idea.get("expectedReturn") or -9) < 0.04:
             continue
         if any(row.get("label") == label and row.get("status") != "closed" for row in book["rows"]):
             continue
@@ -2311,14 +2284,14 @@ def _learn_return(value):
 
 
 def _maybe_refit(book):
-    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and row.get("realizedReturn") is not None]
+    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and not row.get("sample") and float(row.get("expectedReturn") or -9) >= 0.04 and row.get("realizedReturn") is not None]
     if len(closed) < 5:
         return book
     return refit_book(book)
 
 
 def refit_book(book):
-    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and row.get("realizedReturn") is not None]
+    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and not row.get("sample") and float(row.get("expectedReturn") or -9) >= 0.04 and row.get("realizedReturn") is not None]
     frozen = [(row.get("id"), row.get("realizedReturn"), row.get("exitDebit")) for row in closed]
     if len(closed) < 5:
         book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": f"Need 5 closed marks. Have {len(closed)}. Nothing was refit."})
@@ -2474,7 +2447,6 @@ def scan_payload(force=False):
             if payload["source"] == "yahoo-15m":
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
-                    fill_sample(book, payload, tape)
                     record_iv_minute(tape)
                 spot = payload["features"]["spot"]
                 payload["notice"] = f"Yahoo bid/ask, about 15 minutes delayed. Underlying is the forward from this chain, {spot:.2f}, not the index last sale."
@@ -2482,7 +2454,6 @@ def scan_payload(force=False):
                 quote = _quote_dt(tape.get("quoteTime"))
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
-                    fill_sample(book, payload, tape)
                     record_iv_minute(tape)
                     payload["notice"] = f"Last CBOE print is {_fmt_et(quote)}." if quote else ""
                 elif quote:
@@ -2516,7 +2487,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-44", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-45", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "off"}
 
 
 @app.post("/api/book/merge")
@@ -3239,9 +3210,9 @@ function pathChart(row){
 }
 
 function journal(){
-  const open = book.rows.filter(r => r.status==="open");
-  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled");
-  const recs = closed.filter(r => !r.sample && Number(r.expectedReturn) >= 0.04);
+  const open = book.rows.filter(r => r.status==="open" && !r.sample && Number(r.expectedReturn)>=0.04);
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04);
+  const recs = closed;
   const pnl = r => pnlOf(r.debit, r.status==="closed" ? r.exitDebit : r.liveMark, r.profitLoss);
   const recPnl = recs.map(pnl).filter(n => n!=null);
   const total = recPnl.reduce((s,n)=>s+n, 0);
@@ -3282,7 +3253,7 @@ function journal(){
   }).join("") : `<p class="empty">No closed trades.</p>`;
   return `<h2 class="page">Journal</h2>
     <div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b class="${k==="Profit/loss"?(total>=0?"call":"put"):""}">${v}</b></div>`).join("")}</div>
-    <p class="muted" style="margin-top:10px">The score is recommendations only. A trade counts if it cleared the 4% hurdle. Filler and unfilled limits do not.</p>
+    <p class="muted" style="margin-top:10px">Only trades that cleared the 4% hurdle are kept. Nothing else is stored or used to learn.</p>
     <h2 style="margin-top:16px">Open · ${open.length}</h2>${openHtml}
     <h2 style="margin-top:16px">Closed · ${closed.length}</h2>${closedHtml}`;
 }
@@ -3304,7 +3275,7 @@ function refit(){
 }
 
 function learning(){
-  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled");
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04);
   const weights = Object.entries(book.weights||{}).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const search = (book.search || []).slice().sort((a,b) => Number(b.kept) - Number(a.kept) || Math.abs(b.rho||0) - Math.abs(a.rho||0));
   const rows = search.length ? search.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.rho==null?"—":Number(r.rho).toFixed(2)} · ${r.kept?"kept":"dropped"}</span></div>`).join("") : `<p class="empty">No search yet. It runs after 5 locked results. New trades store the wider snap.</p>`;
@@ -3314,7 +3285,7 @@ function learning(){
 }
 
 function report(){
-  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && r.realizedReturn!=null && r.closedTs);
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04 && r.realizedReturn!=null && r.closedTs);
   const by = new Map();
   closed.forEach(r => {
     const date = r.closedTs.slice(0,10);
