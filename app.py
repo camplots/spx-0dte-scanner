@@ -2307,7 +2307,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-16", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-17", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2932,31 +2932,34 @@ function journal(){
   const closed = book.rows.filter(r => r.status==="closed");
   const openHtml = open.length ? open.map(r => {
     const now = r.liveMark;
-    const up = now==null ? null : (now - r.debit) * 100;
-    const tone = up==null ? "muted" : up>=0 ? "call" : "put";
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${up==null?"—":money(up)}</p></div>
+    const pts = now==null ? null : now - r.debit;
+    const pnl = pts==null ? null : pts * 100;
+    const tone = pnl==null ? "muted" : pnl>=0 ? "call" : "put";
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
-        <div class="stat"><span>Current</span><b>${now==null?"—":money(now)}</b></div>
+        <div class="stat"><span>Bid now</span><b>${now==null?"—":money(now)}</b></div>
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>$ up / down</span><b class="${tone}">${up==null?"—":money(up)}</b></div>
+        <div class="stat"><span>Points</span><b class="${tone}">${pts==null?"—":(pts>=0?"+":"")+pts.toFixed(2)}</b></div>
       </div>
+      <p class="note">${pnl==null?"No bid yet.":money(pnl)+" on one contract. Points "+(pts>=0?"+":"")+pts.toFixed(2)+", times $100."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open. Take a name on Trades and it moves here.</p>`;
   const closedHtml = closed.slice(0,30).map(r => {
-    const pnl = dollars(r.debit, r.realizedReturn||0);
+    const pnl = (r.exitDebit - r.debit) * 100;
+    const pts = r.exitDebit - r.debit;
     return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${pnl>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Sold</span><b>${money(r.exitDebit||0)}</b></div>
         <div class="stat"><span>Take profit</span><b>${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>$ up / down</span><b class="${pnl>=0?"call":"put"}">${money(pnl)}</b></div>
+        <div class="stat"><span>Points</span><b class="${pnl>=0?"call":"put"}">${pts>=0?"+":""}${pts.toFixed(2)}</b></div>
       </div>
-      <p class="note">${r.closeReason||"closed"}</p></article>`;
+      <p class="note">${money(pnl)} on one contract. Sold ${money(r.exitDebit||0)} against paid ${money(r.debit)}. ${r.closeReason||"closed"}</p></article>`;
   }).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. The next chain read updates the current bid. Dollars are per contract.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. Bid now is what a later chain will pay. Points are bid minus paid. Dollars are that times $100, one contract.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
