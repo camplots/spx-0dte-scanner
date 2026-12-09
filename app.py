@@ -658,7 +658,7 @@ def vol_state(live_iv):
         implied = [{"min": row["min"], "atmIv": row["atmIv"]} for row in sorted(iv_by[latest], key=lambda row: row["min"])]
     prior = [day for day in sorted(iv_by) if day < latest and len(iv_by[day]) >= 30]
     ref_days = prior[-3:]
-    avg_ready = len(ref_days) >= 3
+    avg_ready = len(ref_days) >= 2
     implied_avg = []
     avg_level = None
     if avg_ready:
@@ -673,7 +673,7 @@ def vol_state(live_iv):
                 hit = next((row["atmIv"] for row in iv_by[day] if row["min"] == minute), None)
                 if hit is not None:
                     found.append(hit)
-            if len(found) == 3:
+            if len(found) == len(ref_days):
                 implied_avg.append({"min": minute, "atmIv": r3(sum(found) / 3)})
     ref_iv = avg_level if avg_ready and avg_level else live_iv
     spikes = []
@@ -1320,6 +1320,82 @@ def _spy_volume_by_minute():
     return out
 
 
+def backfill_iv_sessions(days=3):
+    """Store ATM IV from the last sessions' own SPXW call and put minute bars."""
+    spots = {}
+    try:
+        raw = _yahoo_get("https://query1.finance.yahoo.com/v8/finance/chart/%5ESPX?interval=1m&range=5d&includePrePost=false")
+        result = json.loads(raw)["chart"]["result"][0]
+        for stamp, price in zip(result.get("timestamp") or [], (result["indicators"]["quote"][0].get("close") or [])):
+            if isinstance(price, (int, float)) and price > 1000 and stamp:
+                spots[int(stamp)] = float(price)
+    except Exception:
+        return 0
+    by_day = {}
+    for stamp, price in spots.items():
+        dt = datetime.fromtimestamp(stamp, ET)
+        if dt.weekday() >= 5:
+            continue
+        clock = dt.hour * 60 + dt.minute
+        if clock < 9 * 60 + 30 or clock >= 16 * 60:
+            continue
+        by_day.setdefault(dt.strftime("%Y-%m-%d"), []).append((stamp, price, clock - (9 * 60 + 30)))
+    stored = _read_iv_bars()
+    have = {row.get("t") for row in stored}
+    wrote = 0
+    for day in sorted(by_day)[-days:]:
+        rows = by_day[day]
+        if len(rows) < 30:
+            continue
+        atm = round(rows[0][1] / 5) * 5
+        code = datetime.strptime(day, "%Y-%m-%d").strftime("%y%m%d")
+        exp = datetime.strptime(day, "%Y-%m-%d").replace(hour=16, minute=0, tzinfo=ET)
+        sides = {}
+        for right, letter in (("call", "C"), ("put", "P")):
+            symbol = f"SPXW{code}{letter}{int(atm * 1000):08d}"
+            try:
+                raw = _yahoo_get(
+                    "https://query1.finance.yahoo.com/v8/finance/chart/" + symbol + "?interval=1m&range=5d&includePrePost=false"
+                )
+                result = json.loads(raw)["chart"]["result"][0]
+                side = {}
+                for stamp, price in zip(result.get("timestamp") or [], (result["indicators"]["quote"][0].get("close") or [])):
+                    if isinstance(price, (int, float)) and price > 0 and stamp:
+                        side[int(stamp) // 60] = float(price)
+                sides[right] = side
+            except Exception:
+                sides[right] = {}
+        for stamp, spot, minute in rows:
+            key = datetime.fromtimestamp(stamp, ET).strftime("%Y-%m-%dT%H:%M")
+            if key in have:
+                continue
+            t_exp = max((exp.timestamp() - stamp) / (365.25 * 24 * 3600), 1 / (365.25 * 24 * 4))
+            ivs = {}
+            for right in ("call", "put"):
+                price = sides.get(right, {}).get(stamp // 60)
+                if price is None:
+                    continue
+                iv = implied_vol(spot, atm, t_exp, price, right)
+                if iv:
+                    ivs[right] = iv
+            if len(ivs) < 1:
+                continue
+            call_iv = ivs.get("call", ivs.get("put"))
+            put_iv = ivs.get("put", ivs.get("call"))
+            stored.append({
+                "t": key, "day": day, "min": minute, "spot": round(spot, 2), "strike": atm,
+                "callIv": round(call_iv, 4), "putIv": round(put_iv, 4),
+                "atmIv": round((call_iv + put_iv) / 2, 4),
+            })
+            have.add(key)
+            wrote += 1
+    if wrote:
+        stored.sort(key=lambda row: row["t"])
+        _IV_FILE.parent.mkdir(parents=True, exist_ok=True)
+        _IV_FILE.write_text(json.dumps(stored[-5000:]))
+    return wrote
+
+
 def _yahoo_minutes():
     """Real 1-minute SPX closes from Yahoo. Empty if the chart is not there."""
     try:
@@ -1340,7 +1416,12 @@ def _yahoo_minutes():
         out_s.append(int(stamp))
     if out_s:
         record_spx_minutes(out_s, out_c)
-    return out_c[-120:], out_v[-120:]
+    volumes = _spy_volume_by_minute()
+    aligned = []
+    for stamp, vol in zip(out_s, out_v):
+        key = datetime.fromtimestamp(int(stamp), ET).strftime("%Y-%m-%dT%H:%M")
+        aligned.append(volumes.get(key, vol))
+    return out_c[-120:], aligned[-120:]
 
 
 def _tape_from_yahoo(result):
@@ -1622,25 +1703,25 @@ def iv_session_plot():
     prior = [day for day in days[:-1] if len(by_day[day]) >= 30]
     ref_days = prior[-3:]
     reference = []
-    if len(ref_days) >= 3:
+    if len(ref_days) >= 2:
         for minute in range(391):
             found = []
             for day in ref_days:
                 hit = next((row["atmIv"] for row in by_day[day] if row["min"] == minute), None)
                 if hit is not None:
                     found.append(hit)
-            if len(found) == 3:
+            if len(found) == len(ref_days):
                 reference.append({"min": minute, "atmIv": round(sum(found) / 3, 4)})
-    if len(ref_days) >= 3:
-        note = "Solid lines are this session's stored call, put, and ATM IV from the chain. Dashed is the average ATM IV of " + ", ".join(ref_days) + ", and only at minutes all three sessions actually recorded."
+    if len(ref_days) >= 2:
+        note = "Solid lines are this session's stored call, put, and ATM IV from the chain. Dashed is the average ATM IV of " + ", ".join(ref_days) + ", and only at minutes those sessions actually recorded."
     else:
-        note = f"Recorded {len(points)} minute{'s' if len(points) != 1 else ''} on {latest} from the chain's own IV. A 3-session reference is drawn only after three sessions are on file. Sessions stored: {len(days)}."
+        note = f"Recorded {len(points)} minute{'s' if len(points) != 1 else ''} on {latest} from the chain's own IV. A reference is drawn once two sessions are on file. Sessions stored: {len(days)}."
     return {
         "sessionDate": latest,
         "strike": points[-1]["strike"],
         "points": [{"min": row["min"], "atmIv": row["atmIv"], "callIv": row["callIv"], "putIv": row["putIv"]} for row in points],
         "reference": reference,
-        "refDays": ref_days if len(ref_days) >= 3 else [],
+        "refDays": ref_days if len(ref_days) >= 2 else [],
         "sessions": len(days),
         "count": len(bars),
         "openIv": points[0]["atmIv"],
@@ -2085,7 +2166,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-11"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-12"}
 
 
 @app.post("/api/book/merge")
@@ -2491,13 +2572,13 @@ function logicList(){
       <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
       <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
-      <li>If the live ATM IV is above the average of three stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average does not exist until three sessions of the chain's own IV have been stored. It is not filled in.</li>
+      <li>If the live ATM IV is above the average of the stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average is the sessions on file. It is not filled in. A third session is added when that cash session is stored.</li>
       <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is shown as a trade only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
       <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
-      <li>Order flow is up-volume versus down-volume on the 1-minute bars, and whether the last option trade sits on the bid or the ask. It is not an exchange aggressor print. It nudges direction. It is not a trade by itself.</li>
+      <li>Order flow is up-volume versus down-volume on the 1-minute bars. Volume is the SPY minute volume at the same clock time, because the index chart has none. It nudges direction. It is not a trade by itself.</li>
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
-      <li>Implied vol is stored from the chain once a minute while the cash session is open. The 3-session average is those stored minutes only. It is not filled in.</li>
+      <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
       <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
