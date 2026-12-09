@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""SPY front-expiry desk. Long premium only. Positive expectancy or it is not a trade."""
+"""SPX front-expiry desk. Long premium only. Positive expectancy or it is not a trade."""
 
 from __future__ import annotations
 
@@ -29,7 +29,7 @@ async def _lifespan(_app):
     yield
 
 
-app = FastAPI(title="SPY 0DTE Desk", lifespan=_lifespan)
+app = FastAPI(title="SPX 0DTE Desk", lifespan=_lifespan)
 
 YEAR_MIN = 365.25 * 24 * 60
 ET = ZoneInfo("America/New_York")
@@ -51,6 +51,7 @@ _LOCK = threading.Lock()
 _DISK = "/tmp/spy-desk-last.json"
 _BUNDLE = Path(__file__).resolve().parent / "data" / "spy_last.json"
 _SPY_FILE = Path(__file__).resolve().parent / "data" / "spy_minutes.json"
+_SPX_FILE = Path(__file__).resolve().parent / "data" / "spx_minutes.json"
 _IV_FILE = Path(__file__).resolve().parent / "data" / "iv_minutes.json"
 _HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
@@ -557,12 +558,12 @@ def _read_rows(path):
     return rows if isinstance(rows, list) else []
 
 
-def record_spy_minutes(stamps, closes):
-    """Keep the actual 1-minute SPY prints. Prices only, no filled bars."""
-    rows = _read_rows(_SPY_FILE)
+def record_spx_minutes(stamps, closes):
+    """Keep actual 1-minute SPX prints. Prices only, no filled bars."""
+    rows = _read_rows(_SPX_FILE)
     have = {row.get("t") for row in rows}
     for stamp, price in zip(stamps or [], closes or []):
-        if not isinstance(price, (int, float)) or price <= 0 or not stamp:
+        if not isinstance(price, (int, float)) or price < 1000 or not stamp:
             continue
         dt = datetime.fromtimestamp(int(stamp), ET)
         if dt.weekday() >= 5:
@@ -578,8 +579,15 @@ def record_spy_minutes(stamps, closes):
     if not rows:
         return
     rows.sort(key=lambda row: row["t"])
-    _SPY_FILE.parent.mkdir(parents=True, exist_ok=True)
-    _SPY_FILE.write_text(json.dumps(rows[-8000:]))
+    _SPX_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _SPX_FILE.write_text(json.dumps(rows[-8000:]))
+
+
+def _spx_minute_rows():
+    rows = [row for row in _read_rows(_SPX_FILE) if isinstance(row.get("c"), (int, float)) and row["c"] > 1000]
+    if rows:
+        return rows
+    return [row for row in _read_rows(_SPY_FILE) if isinstance(row.get("c"), (int, float)) and row["c"] > 1000]
 
 
 def _range_rv(window):
@@ -608,7 +616,7 @@ def _rv_series(day_rows):
 
 
 def vol_state(live_iv):
-    bars = _read_rows(_SPY_FILE)
+    bars = _spx_minute_rows()
     by_day = {}
     for row in bars:
         by_day.setdefault(row["day"], []).append(row)
@@ -631,7 +639,7 @@ def vol_state(live_iv):
         "implied": [],
         "impliedAvg": [],
         "spikes": [],
-        "note": "No SPY minute bars are stored yet, so realized vol is not plotted.",
+        "note": "No SPX minute bars are stored yet, so realized vol is not plotted.",
     }
     if not by_day:
         return base
@@ -1277,6 +1285,29 @@ def _yahoo_page_result():
     return data["optionChain"]["result"][0]
 
 
+def _yahoo_minutes():
+    """Real 1-minute SPX closes from Yahoo. Empty if the chart is not there."""
+    try:
+        raw = _yahoo_get("https://query1.finance.yahoo.com/v8/finance/chart/%5ESPX?interval=1m&range=5d&includePrePost=false")
+        result = json.loads(raw)["chart"]["result"][0]
+        stamps = result.get("timestamp") or []
+        quote = (result.get("indicators") or {}).get("quote") or [{}]
+        closes = quote[0].get("close") or []
+        volumes = quote[0].get("volume") or []
+    except Exception:
+        return [], []
+    out_c, out_v, out_s = [], [], []
+    for stamp, price, vol in zip(stamps, closes, volumes or [0] * len(closes)):
+        if not isinstance(price, (int, float)) or price < 1000 or not stamp:
+            continue
+        out_c.append(float(price))
+        out_v.append(float(vol or 0))
+        out_s.append(int(stamp))
+    if out_s:
+        record_spx_minutes(out_s, out_c)
+    return out_c[-120:], out_v[-120:]
+
+
 def _tape_from_yahoo(result):
     block = (result.get("options") or [None])[0]
     if not block:
@@ -1339,12 +1370,19 @@ def _tape_from_yahoo(result):
         contracts.append({**row, "iv": iv})
     if len(contracts) < 20:
         raise RuntimeError(f"Yahoo chain only priced {len(contracts)} contracts")
+    closes, volumes = _yahoo_minutes()
+    if closes:
+        if abs(closes[-1] - spot) / spot > 1e-8:
+            closes.append(spot)
+            volumes.append(0.0)
+    else:
+        closes, volumes = [spot], [0.0]
     fetched = datetime.now(timezone.utc)
     stamp = fetched.astimezone(ET).strftime("%Y-%m-%dT%H:%M:%S")
     return {
         "spot": spot,
-        "closes": [spot],
-        "volumes": [0.0],
+        "closes": closes,
+        "volumes": volumes,
         "expiration": int(exp_local.timestamp()),
         "contracts": contracts,
         "asOf": fetched.isoformat(),
@@ -1436,7 +1474,7 @@ def load_tape():
                 except ValueError:
                     stamps.append(0)
             if stamps and any(stamps):
-                record_spy_minutes(stamps, closes)
+                record_spx_minutes(stamps, closes)
         except Exception:
             pass
         quote_dt = _quote_dt(quote_time)
@@ -1641,6 +1679,34 @@ def load_book():
 _BOOK_LOCK = threading.Lock()
 
 
+_FROZEN = ("debit", "takeProfit", "durationMin", "legs", "label", "spot", "expiration", "entryQuote", "manual", "kind", "snap", "ts", "expectedReturn")
+
+
+def _keep_entry(base, incoming):
+    out = dict(base)
+    if base.get("status") == "closed":
+        return out
+    if incoming.get("status") == "closed":
+        out["status"] = "closed"
+        out["exitDebit"] = incoming.get("exitDebit")
+        out["realizedReturn"] = incoming.get("realizedReturn")
+        out["closedTs"] = incoming.get("closedTs")
+        out["closeReason"] = incoming.get("closeReason")
+        out["liveMark"] = incoming.get("liveMark", base.get("liveMark"))
+        out["markNote"] = ""
+        return out
+    if incoming.get("liveMark") is not None:
+        out["liveMark"] = incoming["liveMark"]
+    if "markNote" in incoming:
+        out["markNote"] = incoming.get("markNote") or ""
+    if out.get("entryBid") is None and incoming.get("entryBid") is not None:
+        out["entryBid"] = incoming["entryBid"]
+    for key in _FROZEN:
+        if key in base:
+            out[key] = base[key]
+    return out
+
+
 def _merge_rows(disk_rows, incoming_rows):
     by_id = {}
     for row in list(disk_rows or []):
@@ -1650,9 +1716,7 @@ def _merge_rows(disk_rows, incoming_rows):
         if not isinstance(row, dict) or not row.get("id") or not row.get("label"):
             continue
         prev = by_id.get(row["id"])
-        if prev is not None and prev.get("status") == "closed":
-            continue
-        by_id[row["id"]] = row
+        by_id[row["id"]] = row if prev is None else _keep_entry(prev, row)
     rows = list(by_id.values())
     rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
     return rows[:400]
@@ -1732,10 +1796,16 @@ def mark_open(book, tape, session_open):
         hit = tp is not None and mark + 1e-9 >= float(tp)
         due = elapsed >= float(row.get("durationMin") or 0)
         track = session_open or bool(row.get("manual"))
-        if hit:
+        entry_quote = str(row.get("entryQuote") or "")
+        this_quote = str(tape.get("quoteTime") or tape.get("asOf") or "")
+        same_quote = bool(entry_quote) and entry_quote == this_quote
+        too_soon = elapsed < 2.0
+        if hit and not same_quote and not too_soon:
             _lock_row(row, mark, "target")
             row["markNote"] = ""
-        elif track and due:
+        elif hit:
+            row["markNote"] = "Bid is at the target on the entry read. It is not a sale until a later chain."
+        elif track and due and not same_quote and not too_soon:
             _lock_row(row, mark, "time")
             row["markNote"] = ""
         elif due:
@@ -1755,6 +1825,8 @@ def record_ideas(book, ideas, tape):
     for idea in ideas:
         label = idea.get("label")
         if not label:
+            continue
+        if any(row.get("label") == label and row.get("status") != "closed" for row in book["rows"]):
             continue
         duplicate = False
         for row in book["rows"]:
@@ -1966,7 +2038,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-9"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-10"}
 
 
 @app.post("/api/book/merge")
@@ -2161,14 +2233,29 @@ function loadBook(){
     return { rows: Array.isArray(p.rows) ? p.rows : [], weights: {...WEIGHTS0, ...(p.weights||{})}, discovered: p.discovered || {}, notes: p.notes || [] };
   } catch { return { rows: [], weights: {...WEIGHTS0}, discovered: {}, notes: [] }; }
 }
+function freeze(base, next){
+  const out = {...base};
+  if (base.status === "closed") return out;
+  if (next.status === "closed") {
+    out.status = "closed";
+    out.exitDebit = next.exitDebit;
+    out.realizedReturn = next.realizedReturn;
+    out.closedTs = next.closedTs;
+    out.closeReason = next.closeReason;
+    out.liveMark = next.liveMark;
+    out.markNote = "";
+    return out;
+  }
+  if (next.liveMark != null) out.liveMark = next.liveMark;
+  if ("markNote" in next) out.markNote = next.markNote || "";
+  return out;
+}
 function mergeRows(left, right){
   const by = new Map();
   [...(left||[]), ...(right||[])].forEach(row => {
     if (!row || !row.id || !row.label) return;
     const prev = by.get(row.id);
-    if (!prev) { by.set(row.id, row); return; }
-    if (prev.status === "closed") return;
-    if (row.status === "closed") by.set(row.id, row);
+    by.set(row.id, prev ? freeze(prev, row) : row);
   });
   return [...by.values()].sort((a,b) => String(b.ts||"").localeCompare(String(a.ts||""))).slice(0,400);
 }
@@ -2356,14 +2443,14 @@ function logicList(){
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
       <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
       <li>If the live ATM IV is above the average of three stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average does not exist until three sessions of the chain's own IV have been stored. It is not filled in.</li>
-      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is a trade only when expected return clears the hurdle. Otherwise it stays on the watch list and is not journaled.</li>
+      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is shown as a trade only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
       <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
       <li>Order flow is up-volume versus down-volume on the 1-minute bars, and whether the last option trade sits on the bid or the ask. It is not an exchange aggressor print. It nudges direction. It is not a trade by itself.</li>
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The 3-session average is those stored minutes only. It is not filled in.</li>
       <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
-      <li>A name that clears the hurdle is written to the server book once, during the cash session. The next chain's bid updates the open mark. It locks when the target prints or the hold ends, and only during the cash session. A locked return is never rewritten. Refit changes the weights and any discovered coefficient the next scan uses.</li>
+      <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
   </article>`;
@@ -2541,7 +2628,7 @@ function journal(){
   const closed = book.rows.filter(r => r.status==="closed");
   const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
     <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
+    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
   const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
   return `<h2 class="page">Journal</h2><p class="muted">The chain is read every minute. An open trade closes when that read's bid reaches the sell target. A locked result is not rewritten.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
