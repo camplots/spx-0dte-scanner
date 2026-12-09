@@ -2499,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-29", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-30", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2612,7 +2612,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
-  :root { --bg:#101210; --surface:#181b18; --raised:#22261f; --fg:#efe8d8; --muted:#9a9284; --line:#2e332c; --accent:#e2a322; --call:#3f9d6e; --put:#d15a4a; --ink:#101210; }
+  :root { --bg:#121110; --surface:#1c1a19; --raised:#262220; --fg:#f6efe8; --muted:#a89e96; --line:#342e2c; --accent:#f0a3b0; --call:#3f9d6e; --put:#d15a4a; --ink:#2a161b; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font-family:"IBM Plex Sans",system-ui,sans-serif; }
   button { font:inherit; cursor:pointer; }
@@ -2626,8 +2626,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .between { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:flex-end; }
   button.ghost, button.solid { border-radius:14px; padding:12px 16px; }
   button.ghost { background:var(--surface); color:var(--fg); border:1px solid var(--line); }
-  button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
+  button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; box-shadow:0 6px 16px rgba(240,163,176,.18); }
   button.solid:disabled { opacity:.5; }
+  nav button.on { box-shadow:inset 0 0 0 1px rgba(42,22,27,.15); }
   .stats { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:14px; }
   @media (min-width:720px) { .stats { grid-template-columns:repeat(5,1fr); } header, nav, section, .shelf { padding:16px 24px; } .shelf { padding-top:12px; padding-bottom:0; } }
   .stat, .card, .empty { background:var(--surface); border:1px solid var(--line); border-radius:14px; }
