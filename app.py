@@ -2499,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-30", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-31", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2545,9 +2545,9 @@ def api_take(body: dict = Body(...)):
     idea = next((row for row in ideas if str(row.get("id")) == wanted), None)
     book = load_book()
     if any(row.get("label") == idea.get("label") and row.get("status") != "closed" for row in book["rows"]):
-        book["error"] = "That name is already open. It is on Journal."
+        book["error"] = "That trade is already open. It is on Journal."
         return book
-        book["error"] = "That name is not on the last scan. Scan again, then take it."
+        book["error"] = "That trade is not on the last scan. Scan again, then take it."
         return book
     sell = idea.get("sellBid")
     target = idea.get("takeProfit")
@@ -2947,7 +2947,7 @@ function logicList(){
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
       <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
       <li>If the live ATM IV is above the average of the stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average is the sessions on file. It is not filled in. A third session is added when that cash session is stored.</li>
-      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is shown as a trade only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
+      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A trade is shown only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
       <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
       <li>Order flow is up-volume versus down-volume on the 1-minute bars. Volume is the SPY minute volume at the same clock time, because the index chart has none. It nudges direction. It is not a trade by itself.</li>
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
