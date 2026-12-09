@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""SPX front-expiry desk. Long premium only. Positive expectancy or it is not a trade."""
+"""SPX Unchained. Long premium only. Positive expectancy or it is not a trade."""
 
 from __future__ import annotations
 
+import base64
 import json
 import math
+import os
 import random
 import threading
 import time
@@ -23,13 +25,14 @@ from fastapi.responses import HTMLResponse, JSONResponse
 @asynccontextmanager
 async def _lifespan(_app):
     try:
+        _pull_store()
         _start_iv_recorder()
     except Exception:
         pass
     yield
 
 
-app = FastAPI(title="SPX 0DTE Desk", lifespan=_lifespan)
+app = FastAPI(title="SPX Unchained", lifespan=_lifespan)
 
 YEAR_MIN = 365.25 * 24 * 60
 ET = ZoneInfo("America/New_York")
@@ -328,7 +331,7 @@ def ret(closes, n):
     return closes[-1] / prev - 1 if prev > 0 else 0.0
 
 
-def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift, legs, debit, take_profit, n):
+def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift, legs, debit, take_profit, n, iv_decay=0.0):
     h = max(horizon_min, 1) / YEAR_MIN
     remain = max(t_exp - h, 1 / YEAR_MIN)
     path_sig = max(path_sig, 0.04)
@@ -341,7 +344,8 @@ def mc_book(rng, spot, t_exp, horizon_min, path_sig, spike_p, spike_mult, drift,
         value = 0.0
         for leg in legs:
             base = max(leg["iv"], 0.04)
-            sig = base * (spike_mult if spike else 1)
+            end_iv = max(0.04, base + iv_decay)
+            sig = end_iv * (spike_mult if spike else 1)
             anchor = bs_price(spot, leg["strike"], t_exp, base, leg["right"])
             nxt = bs_price(st, leg["strike"], remain, sig, leg["right"])
             theo = (leg["mid"] * nxt) / anchor if anchor > 0.02 else nxt
@@ -589,6 +593,7 @@ def record_spx_minutes(stamps, closes):
     rows.sort(key=lambda row: row["t"])
     _SPX_FILE.parent.mkdir(parents=True, exist_ok=True)
     _SPX_FILE.write_text(json.dumps(rows[-8000:]))
+    _gh_write("data/spx_minutes.json", _SPX_FILE.read_text(), "Save SPX minutes")
 
 
 def _spx_minute_rows():
@@ -687,6 +692,12 @@ def vol_state(live_iv):
             spikes.append(point["min"])
     rv_now = rv[-1]["rv"] if rv else None
     today_iv = implied[-1]["atmIv"] if implied else live_iv
+    slope = 0.0
+    if len(implied) >= 3:
+        window = implied[-15:]
+        span = window[-1]["min"] - window[0]["min"]
+        if span >= 2:
+            slope = (window[-1]["atmIv"] - window[0]["atmIv"]) / span
     lift = (today_iv / avg_level - 1) if avg_ready and avg_level else 0.0
     flex = clamp(lift / 0.25, 0, 1) if lift > 0.02 else 0.0
     spike = bool(rv_now and ref_iv and rv_now > ref_iv * 1.5)
@@ -705,6 +716,7 @@ def vol_state(live_iv):
         "spike": spike,
         "flex": r3(flex),
         "lift": r3(lift),
+        "ivSlope": r3(slope),
         "rv": rv,
         "implied": implied,
         "impliedAvg": implied_avg,
@@ -812,6 +824,7 @@ def analyze(tape, weights=None, prior=None):
         "ivLift": vol["lift"],
         "ivFlex": flex,
         "rvSpike": spike_now,
+        "crush": crush,
     }
 
     scale = 10.0 if spot > 2000 else 1.0
@@ -821,7 +834,23 @@ def analyze(tape, weights=None, prior=None):
     rich = max(forecast - atm_iv, 0)
     cheapness = clamp(rich / max(atm_iv, 0.08), 0, 1)
     spike_mult = 1.12 + 0.18 * cheapness
+    open_min = max(0.0, 390.0 - float(to_close or 0)) if open_ else 390.0
+    slope = float(vol.get("ivSlope") or 0)
+    # Predictable sharp drops, not the slow session drift.
+    # Open: overnight premium is sold in the first 20 minutes, about 1.8 vol points.
+    # Close: a same-day expiry usually gives back IV in the last 30 minutes, about 1.2.
+    open_left = max(0.0, 20.0 - open_min)
+    close_left = max(0.0, 30.0 - float(to_close or 0)) if same_day else 0.0
+    crush = "open" if open_left > 0 else "close" if close_left > 0 else ""
     rng = random.Random((round(spot * 100) * 131 + tape["expiration"] // 60) & 0xFFFFFFFF)
+
+    def iv_decay_for(mins):
+        hold = max(mins, 1)
+        drift = slope * hold
+        open_hit = 0.018 * min(hold, open_left) / 20.0 if open_left else 0.0
+        close_hit = 0.012 * min(hold, close_left) / 30.0 if close_left else 0.0
+        steep = min(0.0, slope) * hold if slope < -0.001 else 0.0
+        return clamp(drift - open_hit - close_hit + steep, -0.08, 0.04)
 
     def band_for(mins):
         forecast_move = forecast * math.sqrt(max(mins, 1) / YEAR_MIN)
@@ -841,17 +870,17 @@ def analyze(tape, weights=None, prior=None):
         return bid, ask, half, wide
 
     singles, bench = [], []
-    pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 4 and 0.03 <= abs(c["delta"]) <= 0.62]
+    pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 0.8 and 0.03 <= abs(c["delta"]) <= 0.45]
     pool.sort(key=lambda c: abs(abs(c["delta"]) - 0.22))
     for c in pool[:40]:
         bid, ask, half, wide = quote(c)
-        if wide or ask <= 0 or ask < 0.08 * scale or ask > 3.4 * scale:
+        if wide or ask <= 0 or ask < 0.08 * scale or ask > 0.8 * scale:
             continue
         align = direction if c["right"] == "call" else -direction
         flow_align = (flow["optImpulse"] if c["right"] == "call" else -flow["optImpulse"]) if flow["ready"] else 0
         horizons = []
-        for mins in (10, 15, 25, 40, 60):
-            m = min(mins, hold_cap)
+        for mins in (10, 15, 25):
+            m = min(mins, hold_cap, 25)
             if m >= 8 and m not in horizons:
                 horizons.append(m)
         picked = None
@@ -866,7 +895,7 @@ def analyze(tape, weights=None, prior=None):
                 rng, spot, t_exp, duration, forecast, 0.05 * cheapness, spike_mult,
                 clamp(align, -1.2, 1.2) * 0.22,
                 [{"right": c["right"], "strike": c["strike"], "qty": 1, "iv": c["iv"], "mid": c["mid"], "half": half}],
-                ask, tp, 80,
+                ask, tp, 80, iv_decay_for(duration),
             )
             if picked is None or ev > picked["ev"]:
                 picked = {"duration": duration, "band": band, "tp": tp, "need": need, "ev": ev, "prob": prob, "theta": theta_drag, "bid": bid}
@@ -916,8 +945,8 @@ def analyze(tape, weights=None, prior=None):
             "estProb": r3(picked["prob"]),
             "durationMin": picked["duration"],
             "holdReason": (
-                f"Hold {picked['duration']} min. Same-day cap is {hold_cap} min: time left, never over 60, longer only if live IV is above the 3-session average. "
-                f"Tried 10, 15, 25, 40 and 60 and kept the one with the best expected return. "
+                f"Hold {picked['duration']} min. A single is capped at 25 min because it is unhedged. "
+                f"Tried 10, 15 and 25 and kept the one with the best expected return. "
                 f"Closes earlier if a later chain's bid is at ${picked['tp']:.2f}."
             ),
             "requiredMove": picked["need"],
@@ -950,7 +979,7 @@ def analyze(tape, weights=None, prior=None):
                     sell = cq * bid_c + pq * bid_p
                     if debit < 0.3 * scale or debit > 4.5 * scale:
                         continue
-                    duration = min(20, hold_cap)
+                    duration = min(40, hold_cap)
                     band = band_for(duration)
                     gamma = cq * call["gamma"] + pq * put["gamma"]
                     sized = target_inside(debit, abs(net_delta), gamma, spot, band, scale)
@@ -966,7 +995,7 @@ def analyze(tape, weights=None, prior=None):
                             {"right": "call", "strike": call["strike"], "qty": cq, "iv": call["iv"], "mid": call["mid"], "half": half_c},
                             {"right": "put", "strike": put["strike"], "qty": pq, "iv": put["iv"], "mid": put["mid"], "half": half_p},
                         ],
-                        debit, tp, 60,
+                        debit, tp, 60, iv_decay_for(duration),
                     )
                     structure = "straddle" if abs(call["strike"] - put["strike"]) < spot * 0.004 else "strangle"
                     residual = (call["residual"] + put["residual"]) / 2
@@ -995,7 +1024,7 @@ def analyze(tape, weights=None, prior=None):
                         "estProb": r3(prob),
                         "durationMin": duration,
                         "holdReason": (
-                            f"Hold {duration} min. A strangle or straddle is capped at 20 min or the session cap ({hold_cap}), whichever is smaller. "
+                            f"Hold {duration} min. A strangle or straddle is capped at 40 min or the session cap ({hold_cap}), whichever is smaller. "
                             f"Closes earlier if a later chain's bid is at ${tp:.2f}."
                         ),
                         "requiredMove": need,
@@ -1027,7 +1056,7 @@ def analyze(tape, weights=None, prior=None):
     used, kept = set(), []
     for row in combos:
         key = "|".join(f"{leg['right']}{leg['strike']}" for leg in row["legs"])
-        if key in used:
+        if key in used or any(_too_close(row, have) for have in kept):
             continue
         used.add(key)
         kept.append(row)
@@ -1672,6 +1701,7 @@ def record_iv_minute(tape):
     })
     _IV_FILE.parent.mkdir(parents=True, exist_ok=True)
     _IV_FILE.write_text(json.dumps(bars[-5000:]))
+    _gh_write("data/iv_minutes.json", _IV_FILE.read_text(), "Save IV minutes")
 
 
 def iv_session_plot():
@@ -1790,6 +1820,17 @@ def _empty_book():
     return {"rows": [], "weights": {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}, "discovered": {}, "notes": []}
 
 
+def _qualifies(row):
+    if not isinstance(row, dict):
+        return False
+    if row.get("sample") or row.get("closeReason") == "unfilled" or row.get("status") == "cancelled":
+        return False
+    try:
+        return float(row.get("expectedReturn") or -9) >= 0.04
+    except (TypeError, ValueError):
+        return False
+
+
 def load_book():
     try:
         data = json.loads(_BOOK.read_text())
@@ -1797,7 +1838,7 @@ def load_book():
         data = {}
     if not isinstance(data, dict):
         data = {}
-    rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+    rows = [row for row in (data.get("rows") if isinstance(data.get("rows"), list) else []) if _qualifies(row)]
     notes = data.get("notes") if isinstance(data.get("notes"), list) else []
     weights = {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}
     raw = data.get("weights") if isinstance(data.get("weights"), dict) else {}
@@ -1834,10 +1875,16 @@ def _keep_entry(base, incoming):
         out["closedTs"] = incoming.get("closedTs")
         out["closeReason"] = incoming.get("closeReason")
         out["liveMark"] = incoming.get("liveMark", base.get("liveMark"))
+        out["profitLoss"] = incoming.get("profitLoss", base.get("profitLoss"))
+        out["path"] = incoming.get("path") or base.get("path") or []
         out["markNote"] = ""
         return out
     if incoming.get("liveMark") is not None:
         out["liveMark"] = incoming["liveMark"]
+    if incoming.get("profitLoss") is not None:
+        out["profitLoss"] = incoming["profitLoss"]
+    if isinstance(incoming.get("path"), list):
+        out["path"] = incoming["path"]
     if "markNote" in incoming:
         out["markNote"] = incoming.get("markNote") or ""
     if out.get("entryBid") is None and incoming.get("entryBid") is not None:
@@ -1858,9 +1905,90 @@ def _merge_rows(disk_rows, incoming_rows):
             continue
         prev = by_id.get(row["id"])
         by_id[row["id"]] = row if prev is None else _keep_entry(prev, row)
-    rows = list(by_id.values())
+    rows = [row for row in by_id.values() if _qualifies(row)]
     rows.sort(key=lambda row: str(row.get("ts") or ""), reverse=True)
     return rows[:400]
+
+
+_GH_TOKEN = os.environ.get("GITHUB_TOKEN", "").strip()
+_GH_REPO = os.environ.get("GITHUB_REPO", "camplots/spx-0dte-scanner").strip()
+_GH_BRANCH = os.environ.get("GITHUB_DATA_BRANCH", "data").strip() or "data"
+_GH_SHA = {}
+
+
+def _gh_request(method, path, payload=None):
+    if not _GH_TOKEN:
+        return None
+    url = "https://api.github.com/repos/" + _GH_REPO + path
+    data = None if payload is None else json.dumps(payload).encode()
+    req = urllib.request.Request(
+        url,
+        data=data,
+        method=method,
+        headers={
+            "Authorization": "Bearer " + _GH_TOKEN,
+            "Accept": "application/vnd.github+json",
+            "User-Agent": "rail",
+            "X-GitHub-Api-Version": "2022-11-28",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=30) as res:
+            raw = res.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as exc:
+        if exc.code == 404:
+            return None
+        return None
+    except Exception:
+        return None
+
+
+def _gh_read(path):
+    doc = _gh_request("GET", "/contents/" + path + "?ref=" + urllib.parse.quote(_GH_BRANCH))
+    if not isinstance(doc, dict) or not doc.get("content"):
+        return None
+    _GH_SHA[path] = doc.get("sha")
+    try:
+        return base64.b64decode(doc["content"]).decode()
+    except Exception:
+        return None
+
+
+def _gh_write(path, text, message):
+    if not _GH_TOKEN:
+        return False
+    body = {
+        "message": message,
+        "content": base64.b64encode(text.encode()).decode(),
+        "branch": _GH_BRANCH,
+    }
+    if path in _GH_SHA and _GH_SHA[path]:
+        body["sha"] = _GH_SHA[path]
+    else:
+        current = _gh_request("GET", "/contents/" + path + "?ref=" + urllib.parse.quote(_GH_BRANCH))
+        if isinstance(current, dict) and current.get("sha"):
+            body["sha"] = current["sha"]
+    doc = _gh_request("PUT", "/contents/" + path, body)
+    if isinstance(doc, dict) and (doc.get("content") or {}).get("sha"):
+        _GH_SHA[path] = doc["content"]["sha"]
+        return True
+    return False
+
+
+def _pull_store():
+    if not _GH_TOKEN:
+        return
+    for path, local in (("data/book.json", _BOOK), ("data/iv_minutes.json", _IV_FILE), ("data/spx_minutes.json", _SPX_FILE)):
+        text = _gh_read(path)
+        if not text:
+            continue
+        try:
+            json.loads(text)
+        except json.JSONDecodeError:
+            continue
+        local.parent.mkdir(parents=True, exist_ok=True)
+        local.write_text(text)
 
 
 def save_book(book):
@@ -1876,6 +2004,8 @@ def save_book(book):
         tmp = _BOOK.with_suffix(".tmp")
         tmp.write_text(json.dumps(out))
         tmp.replace(_BOOK)
+        text = _BOOK.read_text()
+    _gh_write("data/book.json", text, "Save book")
 
 
 def _exit_bid(contracts, right, strike):
@@ -1900,6 +2030,7 @@ def _lock_row(row, exit_debit, reason):
     row["status"] = "closed"
     row["exitDebit"] = exit_debit
     row["realizedReturn"] = round((exit_debit - debit) / debit, 3) if debit else 0.0
+    row["profitLoss"] = round((exit_debit - debit) * 100, 2)
     row["closedTs"] = datetime.now(timezone.utc).isoformat()
     row["closeReason"] = reason
     return True
@@ -1928,6 +2059,12 @@ def mark_open(book, tape, session_open):
             continue
         mark = round(total, 2)
         row["liveMark"] = mark
+        row["profitLoss"] = round((mark - float(row.get("debit") or 0)) * 100, 2)
+        path = row.get("path") if isinstance(row.get("path"), list) else []
+        stamp = str(tape.get("quoteTime") or tape.get("asOf") or now.isoformat())
+        if not path or path[-1].get("t") != stamp:
+            path.append({"t": stamp, "bid": mark, "pnl": row["profitLoss"]})
+            row["path"] = path[-80:]
         opened = datetime.fromisoformat(row["ts"])
         if opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
@@ -1962,15 +2099,41 @@ def mark_open(book, tape, session_open):
     return book
 
 
+def fill_sample(book, payload, tape):
+    return book
+
+
+def _too_close(left, right, tol=15):
+    a = left.get("legs") if isinstance(left, dict) else None
+    b = right.get("legs") if isinstance(right, dict) else None
+    if not a or not b or len(a) != len(b):
+        return False
+    used = set()
+    for leg in a:
+        hit = None
+        for i, other in enumerate(b):
+            if i in used or leg.get("right") != other.get("right"):
+                continue
+            if abs(float(leg.get("strike") or 0) - float(other.get("strike") or 0)) <= tol:
+                hit = i
+                break
+        if hit is None:
+            return False
+        used.add(hit)
+    return True
+
+
 def record_ideas(book, ideas, tape):
     book = load_book()
     now = datetime.now(timezone.utc)
     wrote = False
     for idea in ideas:
         label = idea.get("label")
-        if not label:
+        if not label or float(idea.get("expectedReturn") or -9) < 0.04:
             continue
         if any(row.get("label") == label and row.get("status") != "closed" for row in book["rows"]):
+            continue
+        if any(row.get("status") != "closed" and _too_close(idea, row) for row in book["rows"]):
             continue
         duplicate = False
         for row in book["rows"]:
@@ -1990,6 +2153,7 @@ def record_ideas(book, ideas, tape):
             "label": label,
             "kind": idea.get("kind"),
             "debit": idea.get("debit"),
+            "entryAsk": idea.get("debit"),
             "takeProfit": idea.get("takeProfit"),
             "durationMin": idea.get("durationMin"),
             "holdReason": idea.get("holdReason") or "",
@@ -2006,13 +2170,98 @@ def record_ideas(book, ideas, tape):
             "liveMark": None,
             "markNote": "",
             "manual": bool(idea.get("manual")),
+            "sample": bool(idea.get("sample")),
             "entryQuote": str(tape.get("quoteTime") or tape.get("asOf") or ""),
+            "order": {
+                "venue": "paper",
+                "state": "filled",
+                "entryLimit": idea.get("debit"),
+                "fillAsk": idea.get("debit"),
+                "filledAt": now.isoformat(),
+                "exit": "legs",
+                "note": "Filled at the ask.",
+            },
         })
         wrote = True
     book["rows"] = book["rows"][:400]
     if wrote:
         save_book(book)
     return wrote
+
+
+def _quote_side(contracts, right, strike, side):
+    for contract in contracts:
+        if contract.get("right") != right:
+            continue
+        if abs(float(contract.get("strike") or 0) - float(strike)) > 0.6:
+            continue
+        if not contract.get("quoted"):
+            continue
+        px = float(contract.get(side) or 0)
+        if px > 0:
+            return px
+    return None
+
+
+def manage_orders(book, tape):
+    """Paper order process. Entry is a limit. Exit sells each option on its own, never as a combo."""
+    now = datetime.now(timezone.utc)
+    contracts = tape.get("contracts") or []
+    book = load_book()
+    changed = False
+    for row in book["rows"]:
+        if row.get("status") == "closed":
+            continue
+        order = row.get("order") if isinstance(row.get("order"), dict) else None
+        if not order:
+            continue
+        opened = datetime.fromisoformat(row["ts"])
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        elapsed = (now - opened).total_seconds() / 60.0
+        if order.get("state") == "working_entry":
+            order["state"] = "filled"
+            order["filledAt"] = now.isoformat()
+            order["fillAsk"] = float(row.get("debit") or 0)
+            order["note"] = "Filled at the ask. A taken trade is not a limit."
+            changed = True
+        elif order.get("state") == "filled":
+            due = elapsed >= float(row.get("durationMin") or 0)
+            sold = []
+            for leg in order.get("exitLegs") or []:
+                bid = _quote_side(contracts, leg.get("right"), leg.get("strike"), "bid")
+                if bid is None:
+                    sold = None
+                    break
+                if due or bid + 1e-9 >= float(leg.get("limit") or 0):
+                    leg["state"] = "sold"
+                    leg["fillBid"] = bid
+                sold.append(bid * float(leg.get("qty") or 1) if leg.get("state") == "sold" else 0)
+            if sold is None:
+                order["note"] = "No bid on a leg."
+            elif all(leg.get("state") == "sold" for leg in order.get("exitLegs") or []):
+                exit_px = round(sum(sold), 2)
+                _lock_row(row, exit_px, "target" if not due else "time")
+                order["state"] = "closed"
+                order["note"] = "Closed by selling each option. Not sent as a combo."
+            else:
+                order["note"] = "Holding. Each leg sells on its own limit, or at the bid if the hold ends."
+            changed = True
+    if changed:
+        save_book(book)
+    return book
+    if len(xs) < 5 or len(xs) != len(ys):
+        return None
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    num = dx = dy = 0.0
+    for x, y in zip(xs, ys):
+        a, b = x - mx, y - my
+        num += a * b
+        dx += a * a
+        dy += b * b
+    den = math.sqrt(dx * dy)
+    return num / den if den else 0.0
 
 
 def _pearson(xs, ys):
@@ -2030,23 +2279,30 @@ def _pearson(xs, ys):
     return num / den if den else 0.0
 
 
+def _learn_return(value):
+    return max(-0.15, min(0.15, float(value)))
+
+
 def _maybe_refit(book):
-    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and not row.get("sample") and float(row.get("expectedReturn") or -9) >= 0.04 and row.get("realizedReturn") is not None]
     if len(closed) < 5:
         return book
     return refit_book(book)
 
 
 def refit_book(book):
-    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and not row.get("sample") and float(row.get("expectedReturn") or -9) >= 0.04 and row.get("realizedReturn") is not None]
     frozen = [(row.get("id"), row.get("realizedReturn"), row.get("exitDebit")) for row in closed]
     if len(closed) < 5:
         book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": f"Need 5 closed marks. Have {len(closed)}. Nothing was refit."})
         book["notes"] = book["notes"][:40]
         save_book(book)
         return book
-    win = [row for row in closed if row["realizedReturn"] > 0.08]
-    lose = [row for row in closed if row["realizedReturn"] < -0.08]
+    win = [row for row in closed if _learn_return(row["realizedReturn"]) > 0.08]
+    lose = [row for row in closed if _learn_return(row["realizedReturn"]) < -0.08]
+    n = len(closed)
+    trust = max(0.0, min(1.0, (n - 5) / 35.0))
+    shrink = n / (n + 24.0)
 
     def mean_snap(rows, key):
         if not rows:
@@ -2068,9 +2324,18 @@ def refit_book(book):
         direction = edge if up else -edge
         if not math.isfinite(direction) or abs(direction) < 1e-6:
             continue
-        nxt[key] = max(2.0, min(80.0, nxt[key] * (1.06 if direction > 0 else 0.94)))
-    nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + 0.008) if len(win) < len(lose) else max(0.03, nxt["minExpectedReturn"] - 0.004)
-    ys = [float(row["realizedReturn"]) for row in closed]
+        step = 0.06 * trust
+        nxt[key] = max(2.0, min(80.0, nxt[key] * (1 + step if direction > 0 else 1 - step)))
+        base = DEFAULT_WEIGHTS.get(key)
+        if base:
+            span = 0.25 + 0.75 * trust
+            nxt[key] = max(base * (1 - span), min(base * (1 + span), nxt[key]))
+    hurdle_step = (0.008 if len(win) < len(lose) else 0.004) * trust
+    if len(win) < len(lose):
+        nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + hurdle_step)
+    else:
+        nxt["minExpectedReturn"] = max(0.03, nxt["minExpectedReturn"] - hurdle_step)
+    ys = [_learn_return(row["realizedReturn"]) for row in closed]
     keys = sorted({key for row in closed for key in (row.get("snap") or {}) if key != "expectedReturn"})
 
     def series(name):
@@ -2090,10 +2355,11 @@ def refit_book(book):
             search.append({"key": key, "rho": None, "kept": False, "why": "no variation"})
             continue
         rho = _pearson(xs, ys)
-        if rho is None or abs(rho) < 0.35:
-            search.append({"key": key, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+        shrunk = None if rho is None else rho * shrink
+        if shrunk is None or abs(shrunk) < 0.35:
+            search.append({"key": key, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "small sample" if rho and abs(rho) >= 0.35 else "under 0.35"})
             continue
-        found[key] = round(max(-8.0, min(8.0, rho * 6)), 3)
+        found[key] = round(max(-8.0, min(8.0, shrunk * 6 * trust)), 3)
         search.append({"key": key, "rho": round(rho, 2), "kept": True, "why": "kept"})
     if len(closed) >= 8:
         moving = sorted(keys, key=lambda key: vary(series(key)), reverse=True)[:6]
@@ -2104,16 +2370,17 @@ def refit_book(book):
                 if vary(xs) < 1e-6:
                     continue
                 rho = _pearson(xs, ys)
-                if rho is None or abs(rho) < 0.35:
-                    search.append({"key": name, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+                shrunk = None if rho is None else rho * shrink
+                if shrunk is None or abs(shrunk) < 0.35:
+                    search.append({"key": name, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "small sample" if rho and abs(rho) >= 0.35 else "under 0.35"})
                     continue
-                found[name] = round(max(-8.0, min(8.0, rho * 6)), 3)
+                found[name] = round(max(-8.0, min(8.0, shrunk * 6 * trust)), 3)
                 search.append({"key": name, "rho": round(rho, 2), "kept": True, "why": "kept"})
     book["weights"] = nxt
     book["discovered"] = found
     book["search"] = search[:40]
     kept = [row["key"] for row in search if row.get("kept")]
-    text = f"Searched {len(search)} signals on {len(closed)} locked marks. Kept {len(kept)}: {', '.join(kept) if kept else 'none'}. Prior marks were not rewritten."
+    text = f"Searched {len(search)} signals on {n} locked marks. A result is capped at 15% for learning, and the move is shrunk until 40 closes. Kept {len(kept)}: {', '.join(kept) if kept else 'none'}. Prior marks were not rewritten."
     book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": text})
     book["notes"] = book["notes"][:40]
     for row, (rid, ret, exit_debit) in zip(closed, frozen):
@@ -2176,6 +2443,7 @@ def scan_payload(force=False):
         payload["live"] = payload["source"] in ("cboe-delayed", "yahoo-15m")
         if payload["live"]:
             mark_open(book, tape, bool(payload["features"].get("marketOpen")))
+            manage_orders(book, tape)
             if payload["source"] == "yahoo-15m":
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
@@ -2219,7 +2487,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-12"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-45", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "off"}
 
 
 @app.post("/api/book/merge")
@@ -2264,8 +2532,14 @@ def api_take(body: dict = Body(...)):
     ideas = list(payload.get("watch") or []) + list(payload.get("ideas") or []) + list(payload.get("combos") or [])
     idea = next((row for row in ideas if str(row.get("id")) == wanted), None)
     book = load_book()
-    if not idea:
-        book["error"] = "That name is not on the last scan. Scan again, then take it."
+    if idea is None:
+        book["error"] = "That trade is not on the last scan. Scan again, then take it."
+        return book
+    if any(row.get("label") == idea.get("label") and row.get("status") != "closed" for row in book["rows"]):
+        book["error"] = "That trade is already open. It is on Journal."
+        return book
+    if float(idea.get("expectedReturn") or -9) < 0:
+        book["error"] = "Expected return is negative. Not a trade."
         return book
     sell = idea.get("sellBid")
     target = idea.get("takeProfit")
@@ -2288,6 +2562,16 @@ def api_take(body: dict = Body(...)):
 @app.post("/api/book/refit")
 def api_refit():
     return refit_book(load_book())
+
+
+@app.post("/api/scan")
+def api_scan_post(body: dict = Body(default={})):
+    rows = body.get("rows") if isinstance(body, dict) and isinstance(body.get("rows"), list) else []
+    if rows:
+        book = load_book()
+        book["rows"] = _merge_rows(book.get("rows"), rows)
+        save_book(book)
+    return api_scan(int((body or {}).get("fresh") or 0))
 
 
 @app.get("/api/scan")
@@ -2316,11 +2600,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SPX front-expiry desk</title>
+<title>SPX Unchained</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
-  :root { --bg:#101210; --surface:#181b18; --raised:#22261f; --fg:#efe8d8; --muted:#9a9284; --line:#2e332c; --accent:#e2a322; --call:#3f9d6e; --put:#d15a4a; --ink:#101210; }
+  :root { --bg:#121110; --surface:#1c1a19; --raised:#262220; --fg:#f6efe8; --muted:#a89e96; --line:#342e2c; --accent:#f0a3b0; --call:#3f9d6e; --put:#d15a4a; --ink:#2a161b; }
   * { box-sizing: border-box; }
   body { margin:0; background:var(--bg); color:var(--fg); font-family:"IBM Plex Sans",system-ui,sans-serif; }
   button { font:inherit; cursor:pointer; }
@@ -2334,8 +2618,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .between { display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap; align-items:flex-end; }
   button.ghost, button.solid { border-radius:14px; padding:12px 16px; }
   button.ghost { background:var(--surface); color:var(--fg); border:1px solid var(--line); }
-  button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; }
+  button.solid { background:var(--accent); color:var(--ink); border:0; font-weight:600; box-shadow:0 6px 16px rgba(240,163,176,.18); }
   button.solid:disabled { opacity:.5; }
+  nav button.on { box-shadow:inset 0 0 0 1px rgba(42,22,27,.15); }
   .stats { display:grid; grid-template-columns:repeat(2,1fr); gap:8px; margin-top:14px; }
   @media (min-width:720px) { .stats { grid-template-columns:repeat(5,1fr); } header, nav, section, .shelf { padding:16px 24px; } .shelf { padding-top:12px; padding-bottom:0; } }
   .stat, .card, .empty { background:var(--surface); border:1px solid var(--line); border-radius:14px; }
@@ -2355,10 +2640,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .idea .body { padding:14px; width:100%; }
   .idea h3 { margin:0; font-size:18px; }
   .call { color:var(--call); } .put { color:var(--put); }
-  .rail { position:relative; height:64px; margin-top:8px; }
+  .rail { position:relative; height:64px; margin-top:8px; overflow:hidden; }
   .band { position:absolute; top:28px; height:8px; background:var(--raised); border-radius:99px; }
   .spotline { position:absolute; top:16px; width:1px; height:32px; background:var(--fg); }
   .dot { position:absolute; top:24px; width:12px; height:12px; border-radius:99px; transform:translateX(-50%); }
+  .chain { border:1px solid var(--line); border-radius:14px; overflow:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
   table { width:100%; border-collapse:collapse; font-size:13px; min-width:640px; }
   th, td { text-align:left; padding:8px 10px; }
   th { color:var(--muted); font-weight:500; background:var(--raised); }
@@ -2377,7 +2664,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
   svg { width:100%; height:200px; display:block; }
   #view { scroll-margin-top: 72px; }
-  h2.page { font-size:22px; margin:0 0 12px; color:var(--fg); }
+  .jcard h3 { margin:0; font-size:18px; }
+  .jcard .between { align-items:center; }
+  .jcard .stats { grid-template-columns:1fr 1fr !important; }
+  .jcard .meta { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+  .jcard .meta p { margin:0; }
+  .jcard form { display:grid; grid-template-columns:1fr; gap:8px; justify-items:center; margin-top:12px; }
+  .jcard form input { width:8rem; height:44px; text-align:center; }
+  .jcard form button { width:100%; height:44px; text-align:center; }
+  .pop { position:fixed; inset:0; background:rgba(10,8,8,.62); z-index:20; display:flex; align-items:center; justify-content:center; padding:16px; }
+  .pop .card { width:min(420px, 100%); }
 </style>
 </head>
 <body>
@@ -2385,27 +2681,28 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="between">
     <div>
       <p class="kicker">RAIL</p>
-      <h1>SPX front-expiry desk</h1>
-      <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
+      <h1>SPX Unchained</h1>
+      <p class="lede">Learning and development, optimisation via accumulated trade outcomes paired with modest, self-reflective, squid like personality disorders</p>
     </div>
     <div class="row">
-      <button class="ghost" id="sound">Sound on</button>
       <button class="solid" id="scan">Scan now</button>
     </div>
   </div>
 </header>
 <nav id="tabs"></nav>
 <div class="shelf" id="shelf">
-  <p class="note" id="note">Waiting on the chain</p>
+  <p class="note" id="note">Waiting on the chain <button class="ghost" id="sound" style="margin-left:8px;padding:2px 8px;font-size:11px">Sound on</button></p>
   <div class="stats" id="stats"></div>
   <div id="pressure"></div>
 </div>
 <section id="view"></section>
+<div id="pop"></div>
 <script>
 const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["learning","Learn"],["report","Report"]];
 const KEY = "rail-book-v1";
 const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
-let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
+let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false, lastScan = 0;
+let audio = null;
 let book = loadBook();
 const $ = (id) => document.getElementById(id);
 
@@ -2425,10 +2722,12 @@ function freeze(base, next){
     out.closedTs = next.closedTs;
     out.closeReason = next.closeReason;
     out.liveMark = next.liveMark;
+    if (Array.isArray(next.path)) out.path = next.path;
     out.markNote = "";
     return out;
   }
   if (next.liveMark != null) out.liveMark = next.liveMark;
+  if (Array.isArray(next.path)) out.path = next.path;
   if ("markNote" in next) out.markNote = next.markNote || "";
   return out;
 }
@@ -2458,20 +2757,58 @@ function pct(n,d=2){ return (n*100).toFixed(d) + "%"; }
 function money(n){ const s = n<0?"-":""; return s + "$" + Math.abs(n).toFixed(2); }
 function dollars(debit, realized){ return realized * debit * 100; }
 
-function chime(){
+function unlock(){
   const Ctx = window.AudioContext || window.webkitAudioContext;
   if (!Ctx) return;
-  const ctx = new Ctx();
-  const now = ctx.currentTime;
-  [[0,660],[0.12,880]].forEach(([t,f]) => {
-    const o = ctx.createOscillator(), g = ctx.createGain();
-    o.frequency.value = f; o.connect(g); g.connect(ctx.destination);
+  if (!audio) audio = new Ctx();
+  if (audio.state === "suspended") audio.resume();
+  armed = true;
+}
+
+let popq = [];
+function showTrade(row){
+  if (!row) return;
+  popq.push(row);
+  drawPop();
+}
+function drawPop(){
+  const box = $("pop");
+  if (!box) return;
+  const row = popq[0];
+  if (!row) { box.innerHTML = ""; return; }
+  const more = popq.length > 1 ? `<p class="note">${popq.length - 1} more</p>` : "";
+  box.innerHTML = `<div class="pop"><article class="card">
+    <p class="kicker">Trade placed</p>
+    <h2 style="margin:6px 0 10px">${row.label}</h2>
+    <div class="stats">
+      <div class="stat"><span>Paid (ask)</span><b>${money(row.debit)}</b></div>
+      <div class="stat"><span>Profit target</span><b class="call">${money(row.takeProfit)}</b></div>
+      <div class="stat"><span>Hold</span><b>${row.durationMin} min</b></div>
+      <div class="stat"><span>Expected</span><b>${pct(row.expectedReturn||0,1)}</b></div>
+    </div>
+    ${more}
+    <button class="solid" id="popok" type="button" style="margin-top:12px;width:100%">OK</button>
+  </article></div>`;
+  $("popok").onclick = () => { popq.shift(); drawPop(); };
+}
+  if (!soundOn || !armed || !audio) return;
+  const now = audio.currentTime;
+  [[0,740],[0.16,988]].forEach(([t,f]) => {
+    const o = audio.createOscillator(), g = audio.createGain();
+    o.type = "sine";
+    o.frequency.value = f;
+    o.connect(g); g.connect(audio.destination);
     g.gain.setValueAtTime(0.0001, now+t);
-    g.gain.exponentialRampToValueAtTime(0.08, now+t+0.02);
-    g.gain.exponentialRampToValueAtTime(0.0001, now+t+0.22);
-    o.start(now+t); o.stop(now+t+0.24);
+    g.gain.exponentialRampToValueAtTime(0.22, now+t+0.02);
+    g.gain.exponentialRampToValueAtTime(0.0001, now+t+0.28);
+    o.start(now+t); o.stop(now+t+0.3);
   });
-  setTimeout(() => ctx.close(), 800);
+}
+
+function ago(ms){
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return s + "s ago";
+  return Math.floor(s/60) + "m " + (s%60) + "s ago";
 }
 
 function ingest(ideas){
@@ -2492,20 +2829,27 @@ function ingest(ideas){
 async function run(force){
   busy = true; paint();
   try {
-    const res = await fetch("/api/scan" + (force ? "?fresh=1" : ""));
+    const res = await fetch("/api/scan", {
+      method: "POST",
+      headers: {"Content-Type": "application/json"},
+      body: JSON.stringify({fresh: force ? 1 : 0, rows: (book && book.rows) || []})
+    });
     let data = {};
     try { data = await res.json(); }
     catch { data = { error: res.status === 429 ? "CBOE delayed data is being used. Showing the stored chain if one is already loaded. The journal was not touched." : "Scan failed (" + res.status + ")" }; }
     if (!res.ok || data.error) throw new Error(data.error || "Scan failed");
+    const before = new Set((book.rows||[]).filter(r => r.status==="open").map(r => r.id));
     const ids = [...data.ideas, ...data.combos].map(i => i.id);
     const fresh = ids.filter(id => !seen.has(id));
     const hot = data.flow && data.flow.ready && data.flow.leading && data.flow.building;
-    if (seen.size && fresh.length && data.features.marketOpen && soundOn && armed) chime();
-    else if (hot && !flowHot && data.features.marketOpen && soundOn && armed) chime();
+    if (data.book && Array.isArray(data.book.rows)) remember(data.book);
+    const addedRows = (book.rows||[]).filter(r => r.status==="open" && !before.has(r.id));
+    if (addedRows.length && data.features.marketOpen) addedRows.forEach(showTrade);
+    if ((addedRows.length || (seen.size && fresh.length) || (hot && !flowHot)) && data.features.marketOpen && soundOn) chime();
     flowHot = hot;
     seen = new Set(ids);
-    if (data.book && Array.isArray(data.book.rows)) remember(data.book);
     scan = data;
+    lastScan = Date.now();
   } catch (err) {
     scan = scan || null;
     $("note").textContent = err.message || "Scan failed";
@@ -2516,7 +2860,6 @@ function paint(){
   const f = scan && scan.features;
   $("scan").textContent = busy ? "Reading chain…" : "Scan now";
   $("scan").disabled = busy;
-  $("sound").textContent = "Sound " + (soundOn ? "on" : "off");
   $("tabs").innerHTML = TABS.map(([id,label]) => `<button type="button" class="${id===tab?"on":""}" data-tab="${id}">${label}</button>`).join("");
   const board = tab === "trades";
   $("shelf").style.display = board ? "" : "none";
@@ -2530,10 +2873,11 @@ function paint(){
   $("pressure").innerHTML = board ? pressure() + ofiCard() : "";
   if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
-    const base = "Chain as of " + when + ". The next read replaces these prices.";
-    $("note").textContent = scan.notice ? scan.notice : base;
+    const age = lastScan ? ` Last scan <span id="age">${ago(lastScan)}</span>.` : "";
+    const base = "Chain as of " + when + "." + age;
+    $("note").innerHTML = (scan.notice ? scan.notice : base) + ` <button class="ghost" id="sound" style="margin-left:8px;padding:2px 8px;font-size:11px">Sound ${soundOn?"on":"off"}</button>`;
   } else {
-    $("note").textContent = "";
+    $("note").innerHTML = `<button class="ghost" id="sound" style="padding:2px 8px;font-size:11px">Sound ${soundOn?"on":"off"}</button>`;
   }
   const view = {trades: trades, chain: chain, journal: journal, learning: learning, report: report}[tab];
   const needsScan = tab === "trades" || tab === "chain";
@@ -2581,18 +2925,44 @@ function liveOpp(idea){
   return !(typeof idea.sellBid === "number" && idea.sellBid >= idea.takeProfit);
 }
 
+function heldRows(){
+  return (book.rows || []).filter(r => r.status !== "closed" && r.label);
+}
+function held(){
+  return new Set(heldRows().map(r => r.label));
+}
+function near(a, b){
+  const al = a.legs || [], bl = b.legs || [];
+  if (!al.length || al.length !== bl.length) return false;
+  const used = new Set();
+  return al.every(leg => {
+    const i = bl.findIndex((other, n) => !used.has(n) && other.right === leg.right && Math.abs(other.strike - leg.strike) <= 15);
+    if (i < 0) return false;
+    used.add(i);
+    return true;
+  });
+}
+  return new Set((book.rows || []).filter(r => r.status !== "closed").map(r => r.label));
+}
+
 function card(idea, muted){
-  if (!liveOpp(idea)) return "";
+  if (!liveOpp(idea) || held().has(idea.label)) return "";
+  if (Number(idea.expectedReturn) < 0) return "";
+  const open = [...heldRows()];
+  if (open.some(row => near(idea, row))) return "";
   const right = idea.legs[0] && idea.legs[0].right;
   const tone = muted ? "var(--line)" : idea.kind==="single" && right==="put" ? "var(--put)" : idea.kind==="single" ? "var(--call)" : "var(--accent)";
   return `<article class="card idea" style="opacity:${muted?0.8:1}">
     <div class="bar" style="background:${tone}"></div>
     <div class="body">
-      <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
-      <p class="note">Hold ${idea.durationMin} min. ${idea.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
-      <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
-      <p class="muted" style="font-size:14px">${idea.thesis}</p>
-      <p class="note">This chain: pay ${money(idea.debit)} · bid ${money(idea.sellBid)} · sell target ${money(idea.takeProfit)}. $ per contract if the later chain reaches it ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
+      <div class="between"><h3>${idea.label}</h3><p class="note">${muted?"Under hurdle":"Clears hurdle"}</p></div>
+      <div class="stats" style="margin-top:10px">
+        <div class="stat"><span>Pay (ask)</span><b>${money(idea.debit)}</b></div>
+        <div class="stat"><span>Bid (sell)</span><b>${money(idea.sellBid)}</b></div>
+        <div class="stat"><span>Profit target</span><b class="call">${money(idea.takeProfit)}</b></div>
+        <div class="stat"><span>If target hits</span><b>${money((idea.takeProfit-idea.debit)*100)}</b></div>
+      </div>
+        <div class="stat"><span>Hold</span><b>${idea.durationMin} min</b></div>
       <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
     </div></article>`;
 }
@@ -2602,7 +2972,7 @@ function rail(){
   const band = f.expectedMove30;
   const pad = Math.max(f.spot * Math.max(band*3, 0.012), 1);
   const lo = f.spot - pad, hi = f.spot + pad;
-  const x = (s) => ((s-lo)/(hi-lo))*100;
+  const x = (s) => Math.max(4, Math.min(96, ((s-lo)/(hi-lo))*100));
   const dots = ideas.flatMap(idea => idea.legs.map(leg =>
     `<div class="dot" style="left:${x(leg.strike)}%;background:${leg.right==="call"?"var(--call)":"var(--put)"}" title="${idea.label}"></div>`
   )).join("");
@@ -2620,19 +2990,19 @@ function logicList(){
     <p class="note">Chain ATM ${live} · 5m realized ${rv} · 3-session implied average ${avg} · hurdle ${pct(scan.hurdle,1)} · forecast ${pct(f.forecastVol,1)}${v.spike?" · realized spike is in the path":""}${v.flex>0?" · higher IV has opened the band":""}</p>
     <ul class="muted" style="font-size:14px;padding-left:18px;display:grid;gap:8px">
       <li>SPX front expiry from the delayed CBOE chain. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
-      <li>Dollar limits scale with the index. On SPX a single is about $0.60 to $40, a combo leg about $1 to $24, and the combo debit about $3 to $45. Delta gates are unchanged.</li>
-      <li>You pay the ask. The exit is haircut by half the spread. A spread wider than 40% of the mid is dropped.</li>
+      <li>Dollar limits scale with the index. A single is cheap only, about $0.60 to $8, because it is unhedged. A combo leg is about $1 to $24, and the combo debit about $3 to $45.</li>
+      <li>You pay the ask. You sell at the bid. A recorded price is never the mid.</li>
       <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
       <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
       <li>If the live ATM IV is above the average of the stored sessions, the hurdle eases by up to a quarter and the band opens toward the forecast move. That average is the sessions on file. It is not filled in. A third session is added when that cash session is stored.</li>
-      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A name is shown as a trade only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
+      <li>The path is a Monte Carlo reprice at the forecast vol, with the time decay and the spread haircut. A trade is shown only when expected return clears the hurdle. Under the hurdle it stays on the watch list. It is written only if you take it, or automatically during the cash session if it clears.</li>
       <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
       <li>Order flow is up-volume versus down-volume on the 1-minute bars. Volume is the SPY minute volume at the same clock time, because the index chart has none. It nudges direction. It is not a trade by itself.</li>
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
-      <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
+      <li>Two trades are the same trade if each leg is within 15 points of the other. The second is not shown and is not taken.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
@@ -2641,9 +3011,10 @@ function logicList(){
 
 function trades(){
   const f = scan.features;
-  const ideas = scan.ideas.filter(liveOpp);
-  const combos = scan.combos.filter(liveOpp);
-  const watch = scan.watch.filter(liveOpp);
+  const open = held();
+  const ideas = scan.ideas.filter(i => liveOpp(i) && !open.has(i.label));
+  const combos = scan.combos.filter(i => liveOpp(i) && !open.has(i.label));
+  const watch = scan.watch.filter(i => liveOpp(i) && !open.has(i.label));
   const live = ideas.length + combos.length, best = watch[0];
   const hours = f.minutesToExpiry/60;
   let empty = "";
@@ -2806,16 +3177,85 @@ function chain(){
   </div>${ofiCard()}${volChart(scan.volTape)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
+function left(row){
+  const opened = new Date(row.ts).getTime();
+  const end = opened + (Number(row.durationMin) || 0) * 60000;
+  const ms = end - Date.now();
+  if (!isFinite(ms) || ms <= 0) return "0:00";
+  const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
+  return m + ":" + String(s).padStart(2, "0");
+}
+
+function pnlOf(paid, mark, stored){
+  if (typeof stored === "number") return stored;
+  if (paid == null || mark == null) return null;
+  return Math.round((mark - paid) * 10000) / 100;
+}
+
+function pathChart(row){
+  const pts = Array.isArray(row.path) ? row.path.filter(p => p && isFinite(p.pnl)) : [];
+  if (pts.length < 2) return `<p class="note">Path starts on the next chain read.</p>`;
+  const ys = pts.map(p => p.pnl);
+  const lo = Math.min(0, ...ys), hi = Math.max(0, ...ys);
+  const span = hi - lo || 1;
+  const x = i => pts.length===1 ? 0 : (i/(pts.length-1))*100;
+  const y = v => 28 - ((v-lo)/span)*24;
+  const line = pts.map((p,i) => `${i?"L":"M"}${x(i).toFixed(1)},${y(p.pnl).toFixed(1)}`).join(" ");
+  const zero = y(0);
+  const end = ys[ys.length-1];
+  return `<svg viewBox="0 0 100 32" preserveAspectRatio="none" style="width:100%;height:56px;margin-top:8px">
+    <line x1="0" x2="100" y1="${zero}" y2="${zero}" stroke="var(--line)" stroke-dasharray="2 2"/>
+    <path d="${line}" fill="none" stroke="${end>=0?"var(--call)":"var(--put)"}" stroke-width="1.6"/>
+  </svg><p class="note">Position value from the paid ask. Zero is flat. Last ${money(end)}.</p>`;
+}
+
 function journal(){
-  const open = book.rows.filter(r => r.status==="open");
-  const closed = book.rows.filter(r => r.status==="closed");
-  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)}</p></div>
-    <p class="note">Hold ${r.durationMin} min. ${r.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
-    <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
-  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">The chain is read every minute. An open trade closes when that read's bid reaches the sell target. A locked result is not rewritten.</p>
-    <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
+  const open = book.rows.filter(r => r.status==="open" && !r.sample && Number(r.expectedReturn)>=0.04);
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04);
+  const recs = closed;
+  const pnl = r => pnlOf(r.debit, r.status==="closed" ? r.exitDebit : r.liveMark, r.profitLoss);
+  const recPnl = recs.map(pnl).filter(n => n!=null);
+  const total = recPnl.reduce((s,n)=>s+n, 0);
+  const wins = recPnl.filter(n => n>0).length;
+  const tiles = [
+    ["Open", String(open.length)],
+    ["Closed", String(recs.length)],
+    ["Wins", recs.length ? wins+"/"+recs.length : "0"],
+    ["Profit/loss", recPnl.length ? money(total) : "—"]
+  ];
+  const openHtml = open.length ? open.map(r => {
+    const now = r.liveMark;
+    const n = pnl(r);
+    const tone = n==null ? "muted" : n>=0 ? "call" : "put";
+    return `<article class="card jcard"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
+      <div class="stats">
+        <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
+        <div class="stat"><span>Bid (sell)</span><b>${now==null?"—":money(now)}</b></div>
+        <div class="stat"><span>Profit target</span><b class="call">${money(r.takeProfit)}</b></div>
+        <div class="stat"><span>Profit/loss</span><b class="${tone}">${n==null?"—":money(n)}</b></div>
+      </div>
+      <div class="meta">
+        <p class="note">Time left <b data-left="${r.id}">${left(r)}</b></p>
+        <p class="note" style="text-align:right">${r.durationMin} min hold</p>
+      </div>
+      ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
+      ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
+      ${pathChart(r)}
+      <form data-id="${r.id}"><input value="${now==null?"":now}" inputmode="decimal" aria-label="Close at"/><button class="solid" type="submit">Close Position</button></form></article>`;
+  }).join("") : `<p class="empty">Nothing open.</p>`;
+  const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : r.closeReason==="unfilled" ? "Not filled" : "Closed";
+  const closedHtml = closed.length ? closed.slice(0,40).map(r => {
+    const n = pnl(r);
+    const tone = n==null ? "muted" : n>=0 ? "call" : "put";
+    return `<article class="card jcard"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
+      <div class="between note" style="margin-top:8px"><span>Ask ${money(r.debit)} → bid ${money(r.exitDebit||0)}</span><span>${reason(r)} · ${r.durationMin} min</span></div>
+      ${pathChart(r)}</article>`;
+  }).join("") : `<p class="empty">No closed trades.</p>`;
+  return `<h2 class="page">Journal</h2>
+    <div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b class="${k==="Profit/loss"?(total>=0?"call":"put"):""}">${v}</b></div>`).join("")}</div>
+    <p class="muted" style="margin-top:10px">Only trades that cleared the 4% hurdle are kept. Nothing else is stored or used to learn.</p>
+    <h2 style="margin-top:16px">Open · ${open.length}</h2>${openHtml}
+    <h2 style="margin-top:16px">Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
 function mean(xs){ return xs.length ? xs.reduce((s,x)=>s+x,0)/xs.length : 0; }
@@ -2835,17 +3275,17 @@ function refit(){
 }
 
 function learning(){
-  const closed = book.rows.filter(r => r.status==="closed");
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04);
   const weights = Object.entries(book.weights||{}).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const search = (book.search || []).slice().sort((a,b) => Number(b.kept) - Number(a.kept) || Math.abs(b.rho||0) - Math.abs(a.rho||0));
   const rows = search.length ? search.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.rho==null?"—":Number(r.rho).toFixed(2)} · ${r.kept?"kept":"dropped"}</span></div>`).join("") : `<p class="empty">No search yet. It runs after 5 locked results. New trades store the wider snap.</p>`;
   const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
-  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">On a close, once 5 results are locked, it searches every stored signal and the products of the ones that move. A correlation of 0.35 or more is kept and used on the next scan. It does not rewrite a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Search again</button></div>
+  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">On a close, once 5 results are locked, it searches every stored signal. A result is capped at 15% for this search. The correlation is shrunk until 40 closes, so a small sample cannot move the score. It does not rewrite a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Search again</button></div>
     <div class="card"><h2>Signal search</h2><p class="muted">${closed.length} locked. Pearson of the entry snap versus the locked return.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
 }
 
 function report(){
-  const closed = book.rows.filter(r => r.status==="closed" && r.realizedReturn!=null && r.closedTs);
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && !r.sample && Number(r.expectedReturn)>=0.04 && r.realizedReturn!=null && r.closedTs);
   const by = new Map();
   closed.forEach(r => {
     const date = r.closedTs.slice(0,10);
@@ -2877,7 +3317,6 @@ function bind(){
     b.disabled = true;
     const res = await fetch("/api/book/take", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: b.dataset.take})});
     if (res.ok) remember(await res.json());
-    if (!book.error) tab = "journal";
     paint();
   });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = async (e) => {
@@ -2894,24 +3333,41 @@ function bind(){
     if (res.ok) remember(await res.json());
     paint();
   };
+  const soundBtn = $("sound");
+  if (soundBtn) soundBtn.onclick = (e) => {
+    e.stopPropagation();
+    unlock();
+    soundOn = !soundOn;
+    if (soundOn) chime();
+    paint();
+  };
 }
 
-$("sound").onclick = () => { soundOn = !soundOn; paint(); };
-$("scan").onclick = () => run(true);
-document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
+$("scan").onclick = () => { unlock(); run(true); };
+document.body.addEventListener("pointerdown", unlock, {once:false});
 setInterval(() => { if (!busy) run(true); }, 60000);
+setInterval(() => {
+  const age = document.getElementById("age");
+  if (age && lastScan) age.textContent = ago(lastScan);
+  if (tab !== "journal") return;
+  (book.rows || []).filter(r => r.status === "open").forEach(r => {
+    const el = document.querySelector(`[data-left="${r.id}"]`);
+    if (el) el.textContent = left(r);
+  });
+}, 1000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(async data => {
-  if (!data || !Array.isArray(data.rows)) return;
-  const serverIds = new Set(data.rows.map(r => r.id));
-  remember(data);
-  const missing = (book.rows || []).filter(r => !serverIds.has(r.id));
-  if (missing.length) {
+  const local = loadBook();
+  if ((local.rows || []).length) book = local;
+  if (data && Array.isArray(data.rows)) remember(data);
+  const have = new Set(((data && data.rows) || []).map(r => r.id));
+  const missing = (book.rows || []).filter(r => !have.has(r.id));
+  if ((book.rows || []).length && (missing.length || !(data && data.rows && data.rows.length))) {
     const res = await fetch("/api/book/merge", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({rows: book.rows})});
     if (res.ok) remember(await res.json());
   }
   if (!busy) paint();
-}).catch(() => {});
-run(true);
+  run(true);
+}).catch(() => run(true));
 </script>
 </body>
 </html>
