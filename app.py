@@ -1204,6 +1204,7 @@ def load_tape():
         data = _cboe_json("https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json")
         payload = data.get("data") or {}
         spot = float(payload.get("current_price") or 0)
+        quote_time = str(payload.get("last_trade_time") or "")
         options = payload.get("options") or []
         codes = set()
         parsed = []
@@ -1274,6 +1275,7 @@ def load_tape():
                 "expiration": int(exp.timestamp()),
                 "contracts": contracts,
                 "asOf": datetime.now(timezone.utc).isoformat(),
+                "quoteTime": quote_time,
                 "source": "cboe-delayed",
                 "expiryCode": chosen,
             }
@@ -1646,6 +1648,26 @@ def refit_book(book):
     return book
 
 
+_LAST_QUOTE = {"t": ""}
+
+
+def _quote_dt(raw):
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        dt = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=ET)
+    return dt.astimezone(ET)
+
+
+def _fmt_et(dt):
+    return dt.strftime("%a %d %b, %I:%M %p ET").replace(" 0", " ")
+
+
 def scan_payload(force=False):
     with _LOCK:
         now = time.time()
@@ -1678,10 +1700,26 @@ def scan_payload(force=False):
         payload["live"] = payload["source"] == "cboe-delayed"
         if payload["live"]:
             mark_open(book, tape, bool(payload["features"].get("marketOpen")))
+            quote = _quote_dt(tape.get("quoteTime"))
             if payload["features"].get("marketOpen"):
                 record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
                 record_iv_minute(tape)
-                payload["notice"] = ""
+                payload["notice"] = f"Last CBOE print is {_fmt_et(quote)}." if quote else ""
+            elif quote:
+                stamp = _fmt_et(quote)
+                seen = _LAST_QUOTE["t"]
+                moved = seen != quote.isoformat()
+                _LAST_QUOTE["t"] = quote.isoformat()
+                stale = quote.date() != datetime.now(ET).date()
+                if not seen:
+                    payload["notice"] = f"Last CBOE print is {stamp}." + (" The cash session has not printed a newer SPX quote." if stale else "")
+                elif moved:
+                    payload["notice"] = f"Print moved. Last CBOE print is {stamp}."
+                else:
+                    payload["notice"] = f"Scan read CBOE again. Print unchanged: {stamp}."
+                if stale:
+                    payload["features"]["sameDay"] = False
+                    payload["features"]["expiryLabel"] = stamp
             else:
                 payload["notice"] = "Cash session is closed. Chain is the delayed CBOE read. Open recommendations are not written until the session is open. A locked result is not rewritten."
         else:
