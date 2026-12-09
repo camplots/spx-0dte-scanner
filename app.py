@@ -44,7 +44,35 @@ DEFAULT_WEIGHTS = {
 }
 
 _CACHE: dict = {"at": 0.0, "payload": None}
-_PRIOR = {"spot": None, "asOf": None, "quotes": [], "history": []}
+_PRIOR_FILE = Path(__file__).resolve().parent / "data" / "prior.json"
+
+
+def _load_prior():
+    try:
+        data = json.loads(_PRIOR_FILE.read_text())
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    return {
+        "spot": data.get("spot"),
+        "asOf": data.get("asOf"),
+        "quotes": data.get("quotes") if isinstance(data.get("quotes"), list) else [],
+        "history": data.get("history") if isinstance(data.get("history"), list) else [],
+    }
+
+
+def _save_prior(prior):
+    _PRIOR_FILE.parent.mkdir(parents=True, exist_ok=True)
+    _PRIOR_FILE.write_text(json.dumps({
+        "spot": prior.get("spot"),
+        "asOf": prior.get("asOf"),
+        "quotes": prior.get("quotes") or [],
+        "history": prior.get("history") or [],
+    }))
+
+
+_PRIOR = _load_prior()
 _CRUMB = {"v": "", "at": 0.0}
 _COOL = {"until": 0.0}
 _LOCK = threading.Lock()
@@ -511,41 +539,21 @@ def order_flow(closes, volumes, chain):
         else:
             put_n += lift * w
             put_w += w
-    call_lift = call_n / call_w if call_w else 0.0
-    put_lift = put_n / put_w if put_w else 0.0
-    readable = call_w + put_w > 0
-    book = clamp(call_lift - put_lift, -1, 1) if readable else 0.0
+    call_lift = 0.0
+    put_lift = 0.0
+    book = 0.0
     tape = imb(buy, sell)
     recent = imb(buy15, sell15)
-    score = clamp(recent * 0.7 + (book * 0.3 if readable else 0), -1, 1)
+    score = r3(clamp(recent, -1, 1))
     tape_side = "buyers" if recent > 0.12 else "sellers" if recent < -0.12 else "flat"
-    book_side = "none" if not readable else "calls" if book > 0.08 else "puts" if book < -0.08 else "flat"
-    label = "Order flow is balanced. Neither the tape nor the book is leaning."
-    if not readable and tape_side == "buyers":
-        label = "Up-volume is ahead on the last 15 minutes. This chain has no last trade to place on the bid or ask."
-    elif not readable and tape_side == "sellers":
-        label = "Down-volume is ahead on the last 15 minutes. This chain has no last trade to place on the bid or ask."
-    elif not readable:
-        label = "The 1-minute tape is balanced, and this chain has no last trade to place on the bid or ask."
-    elif tape_side == "buyers" and book_side == "calls":
-        label = "Buyers are lifting the tape, and calls last traded toward the ask."
-    elif tape_side == "sellers" and book_side == "puts":
-        label = "Sellers are hitting the tape, and puts last traded toward the ask."
-    elif tape_side == "buyers" and book_side == "puts":
-        label = "The tape is bought, but puts last traded toward the ask. The lean is contested."
-    elif tape_side == "sellers" and book_side == "calls":
-        label = "The tape is sold, but calls last traded toward the ask. The lean is contested."
-    elif tape_side == "buyers":
-        label = "Up-volume is ahead on the last 15 minutes. The option book is not confirming."
+    label = "Up-volume and down-volume are balanced on the last 15 minutes."
+    if tape_side == "buyers":
+        label = "Up-volume is ahead on the last 15 minutes."
     elif tape_side == "sellers":
-        label = "Down-volume is ahead on the last 15 minutes. The option book is not confirming."
-    elif book_side == "calls":
-        label = "Calls last traded toward the ask. The share tape itself is not confirming."
-    elif book_side == "puts":
-        label = "Puts last traded toward the ask. The share tape itself is not confirming."
+        label = "Down-volume is ahead on the last 15 minutes."
     return {
-        "score": r3(score), "tape": r3(tape), "recent": r3(recent), "book": r3(book),
-        "callLift": r3(call_lift), "putLift": r3(put_lift),
+        "score": score, "tape": r3(tape), "recent": r3(recent), "book": 0.0,
+        "callLift": 0.0, "putLift": 0.0,
         "buy": round(buy), "sell": round(sell), "delta": round(delta), "label": label,
     }
 
@@ -900,6 +908,11 @@ def analyze(tape, weights=None, prior=None):
             "expectedReturn": r3(picked["ev"]),
             "estProb": r3(picked["prob"]),
             "durationMin": picked["duration"],
+            "holdReason": (
+                f"Hold {picked['duration']} min. Same-day cap is {hold_cap} min: time left, never over 60, longer only if live IV is above the 3-session average. "
+                f"Tried 10, 15, 25, 40 and 60 and kept the one with the best expected return. "
+                f"Closes earlier if a later chain's bid is at ${picked['tp']:.2f}."
+            ),
             "requiredMove": picked["need"],
             "band": picked["band"],
             "score": score,
@@ -976,6 +989,10 @@ def analyze(tape, weights=None, prior=None):
                         "expectedReturn": r3(ev),
                         "estProb": r3(prob),
                         "durationMin": duration,
+                        "holdReason": (
+                            f"Hold {duration} min. A strangle or straddle is capped at 20 min or the session cap ({hold_cap}), whichever is smaller. "
+                            f"Closes earlier if a later chain's bid is at ${tp:.2f}."
+                        ),
                         "requiredMove": need,
                         "band": band,
                         "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8 + _discovered_score(weights, {"range30": range30, "atmIv": atm_iv, "skew": features["ivSkew"], "pcVolume": features["pcVolume"], "moneyness": abs(call["strike"] - spot) / spot, "netDelta": net_delta}),
@@ -1283,6 +1300,24 @@ def _yahoo_page_result():
         end += 1
     data = json.loads(json.loads('"' + page[start:end] + '"'))
     return data["optionChain"]["result"][0]
+
+
+def _spy_volume_by_minute():
+    """SPY minute volume, keyed by ET minute. The index chart has no volume."""
+    try:
+        raw = _yahoo_get("https://query1.finance.yahoo.com/v8/finance/chart/SPY?interval=1m&range=5d&includePrePost=false")
+        result = json.loads(raw)["chart"]["result"][0]
+        stamps = result.get("timestamp") or []
+        volumes = ((result.get("indicators") or {}).get("quote") or [{}])[0].get("volume") or []
+    except Exception:
+        return {}
+    out = {}
+    for stamp, vol in zip(stamps, volumes):
+        if not stamp or not isinstance(vol, (int, float)) or vol <= 0:
+            continue
+        dt = datetime.fromtimestamp(int(stamp), ET)
+        out[dt.strftime("%Y-%m-%dT%H:%M")] = float(vol)
+    return out
 
 
 def _yahoo_minutes():
@@ -1769,6 +1804,7 @@ def mark_open(book, tape, session_open):
     contracts = tape.get("contracts") or []
     book = load_book()
     changed = False
+    locked = False
     for row in book["rows"]:
         if row.get("status") == "closed":
             continue
@@ -1801,12 +1837,12 @@ def mark_open(book, tape, session_open):
         same_quote = bool(entry_quote) and entry_quote == this_quote
         too_soon = elapsed < 2.0
         if hit and not same_quote and not too_soon:
-            _lock_row(row, mark, "target")
+            locked = _lock_row(row, mark, "target") or locked
             row["markNote"] = ""
         elif hit:
             row["markNote"] = "Bid is at the target on the entry read. It is not a sale until a later chain."
         elif track and due and not same_quote and not too_soon:
-            _lock_row(row, mark, "time")
+            locked = _lock_row(row, mark, "time") or locked
             row["markNote"] = ""
         elif due:
             row["markNote"] = "Hold is over. It locks on the next chain read, or lock the sale yourself."
@@ -1815,6 +1851,8 @@ def mark_open(book, tape, session_open):
         changed = True
     if changed:
         save_book(book)
+        if locked:
+            book = _maybe_refit(load_book())
     return book
 
 
@@ -1848,6 +1886,7 @@ def record_ideas(book, ideas, tape):
             "debit": idea.get("debit"),
             "takeProfit": idea.get("takeProfit"),
             "durationMin": idea.get("durationMin"),
+            "holdReason": idea.get("holdReason") or "",
             "expectedReturn": idea.get("expectedReturn"),
             "snap": dict(idea.get("snap") or {}),
             "legs": [{"right": leg.get("right"), "strike": leg.get("strike"), "qty": leg.get("qty") or 1} for leg in (idea.get("legs") or [])],
@@ -1883,6 +1922,13 @@ def _pearson(xs, ys):
         dy += b * b
     den = math.sqrt(dx * dy)
     return num / den if den else 0.0
+
+
+def _maybe_refit(book):
+    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    if len(closed) < 5:
+        return book
+    return refit_book(book)
 
 
 def refit_book(book):
@@ -1989,6 +2035,7 @@ def scan_payload(force=False):
             _PRIOR["asOf"] = tape["asOf"]
             _PRIOR["quotes"] = quotes
             _PRIOR["history"] = payload["flow"]["history"]
+            _save_prior(_PRIOR)
         payload["flow"].pop("holdPrior", None)
         payload["source"] = tape.get("source", "cboe-delayed")
         payload["contractCount"] = len(tape["contracts"])
@@ -2038,7 +2085,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-11"}
 
 
 @app.post("/api/book/merge")
@@ -2071,6 +2118,7 @@ def api_close(body: dict = Body(...)):
             if before is not None and row.get("status") == "closed" and row.get("realizedReturn") != before:
                 row["realizedReturn"] = before
             save_book(book)
+            book = _maybe_refit(load_book())
             break
     return load_book()
 
@@ -2407,7 +2455,8 @@ function card(idea, muted){
     <div class="bar" style="background:${tone}"></div>
     <div class="body">
       <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
-      <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · ${idea.durationMin} min · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
+      <p class="note">Hold ${idea.durationMin} min. ${idea.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
+      <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
       <p class="muted" style="font-size:14px">${idea.thesis}</p>
       <p class="note">This chain: pay ${money(idea.debit)} · bid ${money(idea.sellBid)} · sell target ${money(idea.takeProfit)}. $ per contract if the later chain reaches it ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
       <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
@@ -2626,7 +2675,8 @@ function chain(){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
-  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
+  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}Paid ${money(r.debit)} · sell target ${money(r.takeProfit)}</p></div>
+    <p class="note">Hold ${r.durationMin} min. ${r.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
     <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
     <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
   const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
@@ -2658,7 +2708,7 @@ function learning(){
   const found = Object.entries(book.discovered||{}).filter(([,v]) => Math.abs(Number(v)) > 0).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
   const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
-  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit writes these to the server. The next scan uses them. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div>${found?`<h2 style="margin-top:14px">Discovered</h2><div style="display:grid;gap:8px;font-family:IBM Plex Mono,monospace;font-size:14px">${found}</div>`:""}<button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
+  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">This runs when a trade closes, once 5 results are locked. It nudges these weights from winners versus losers. It does not rewrite a locked result. The button does the same thing.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div>${found?`<h2 style="margin-top:14px">Discovered</h2><div style="display:grid;gap:8px;font-family:IBM Plex Mono,monospace;font-size:14px">${found}</div>`:""}<button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
     <div class="card"><h2>What the book actually paid</h2><p class="muted">Pearson of the snapshot frozen at entry versus the locked return. A strong reading is a pathway. It is not used to edit old P&L.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
 }
 
