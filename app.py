@@ -1693,7 +1693,8 @@ def mark_open(book, tape, session_open):
         elapsed = (now - opened).total_seconds() / 60.0
         hit = mark + 1e-9 >= float(row.get("takeProfit") or 0)
         due = elapsed >= float(row.get("durationMin") or 0)
-        if session_open and (hit or due):
+        track = session_open or bool(row.get("manual"))
+        if track and (hit or due):
             _lock_row(row, mark, "target" if hit else "time")
             row["markNote"] = ""
         elif due:
@@ -1745,6 +1746,7 @@ def record_ideas(book, ideas, tape):
             "closeReason": None,
             "liveMark": None,
             "markNote": "",
+            "manual": bool(idea.get("manual")),
         })
         wrote = True
     book["rows"] = book["rows"][:400]
@@ -1921,7 +1923,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "yahoo-2"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-1"}
 
 
 @app.get("/api/book")
@@ -1947,6 +1949,25 @@ def api_close(body: dict = Body(...)):
             save_book(book)
             break
     return load_book()
+
+
+@app.post("/api/book/take")
+def api_take(body: dict = Body(...)):
+    payload = _CACHE.get("payload") or {}
+    wanted = str(body.get("id") or "")
+    ideas = list(payload.get("watch") or []) + list(payload.get("ideas") or []) + list(payload.get("combos") or [])
+    idea = next((row for row in ideas if str(row.get("id")) == wanted), None)
+    book = load_book()
+    if not idea:
+        book["error"] = "That name is not on the last scan. Scan again, then take it."
+        return book
+    taken = dict(idea)
+    taken["manual"] = True
+    features = payload.get("features") or {}
+    record_ideas(book, [taken], {"expiration": features.get("expiration"), "spot": features.get("spot")})
+    book = load_book()
+    book.pop("error", None)
+    return book
 
 
 @app.post("/api/book/refit")
@@ -2213,6 +2234,7 @@ function card(idea, muted){
       <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · ${idea.durationMin} min · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
       <p class="muted" style="font-size:14px">${idea.thesis}</p>
       <p class="note">$ per contract if target hits ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
+      ${muted ? `<button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>` : ""}
     </div></article>`;
 }
 
@@ -2269,11 +2291,12 @@ function trades(){
       ${best ? ` Closest that still fits the band: ${best.label} at ${pct(best.expectedReturn,1)}, under the ${pct(scan.hurdle,0)} hurdle.` : " Nothing even fit a target inside the forecast band."}</p>`;
   }
   return `<div class="layout"><div style="display:grid;gap:12px">
+    ${book.error ? `<p class="empty">${book.error}</p>` : ""}
     ${rail()}${empty}
     ${scan.ideas.map(i => card(i,false)).join("")}
     ${scan.combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
     ${scan.combos.map(i => card(i,false)).join("")}
-    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">Target fits the band. Expectancy does not clear ${pct(scan.hurdle,0)} after the spread, so these are not trades and they are not journaled.</p>` : ""}
+    ${scan.watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">These stay off the automatic book. Take it to record the debit and the target. The next chain's bid is checked against that target until it locks. A locked result is not rewritten.</p>` : ""}
     ${scan.watch.map(i => card(i,true)).join("")}
   </div></div>${logicList()}`;
 }
@@ -2423,11 +2446,11 @@ function chain(){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
-  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
+  const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${r.manual?"Taken by you · ":""}${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
     <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A name is written only when the cash session is open and it clears the hurdle.</p>`;
-  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · held plan ${r.durationMin}m</p></article>`).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">The book is on the server. A recommendation is written once, while the session is open. The bid on the next chain updates the mark. Locking stores the exit. Later learning does not change that number.</p>
+    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
+  const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
+  return `<h2 class="page">Journal</h2><p class="muted">The book is on the server. Take a name under the hurdle and it is recorded with its target. The bid on the next chain updates the mark. It locks when the bid reaches the target or the hold ends. Later learning does not change a locked number.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
@@ -2487,6 +2510,15 @@ function bind(){
     tab = b.dataset.tab;
     paint();
     window.scrollTo(0, $("tabs").offsetTop);
+  });
+  document.querySelectorAll("[data-take]").forEach(b => b.onclick = async () => {
+    b.disabled = true;
+    const res = await fetch("/api/book/take", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: b.dataset.take})});
+    if (res.ok) {
+      book = await res.json();
+      if (!book.error) tab = "journal";
+    }
+    paint();
   });
   document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = async (e) => {
     e.preventDefault();
