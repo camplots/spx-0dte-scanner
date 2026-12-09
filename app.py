@@ -2089,7 +2089,7 @@ def mark_open(book, tape, session_open):
 
 
 def fill_sample(book, payload, tape):
-    """Temporary. Keep 3 to 5 open by taking the best under-hurdle names. No late entries."""
+    """Keep up to 10 open. Take the strongest that still pay after the gates."""
     features = payload.get("features") or {}
     if not features.get("marketOpen"):
         return book
@@ -2099,12 +2099,12 @@ def fill_sample(book, payload, tape):
         return book
     book = load_book()
     open_rows = [row for row in book["rows"] if row.get("status") != "closed"]
-    if len(open_rows) >= 3:
+    if len(open_rows) >= 10:
         return book
-    need = 5 - len(open_rows)
+    need = 10 - len(open_rows)
     held = {row.get("label") for row in open_rows}
     pool = list(payload.get("ideas") or []) + list(payload.get("combos") or []) + list(payload.get("watch") or [])
-    pool.sort(key=lambda idea: float(idea.get("expectedReturn") or -9), reverse=True)
+    pool.sort(key=lambda idea: (float(idea.get("score") or -9), float(idea.get("expectedReturn") or -9)), reverse=True)
     chosen = []
     for idea in pool:
         if len(chosen) >= need:
@@ -2126,7 +2126,7 @@ def fill_sample(book, payload, tape):
         held.add(label)
     if chosen:
         record_ideas(book, chosen, tape)
-        payload["notice"] = (payload.get("notice") or "").rstrip() + f" Sample fill took {len(chosen)} to hold 3 to 5 open."
+        payload["notice"] = (payload.get("notice") or "").rstrip() + f" Took the strongest {len(chosen)}. Cap is 10 open."
     return load_book()
 
 
@@ -2148,6 +2148,9 @@ def _too_close(left, right, tol=15):
             return False
         used.add(hit)
     return True
+
+
+def record_ideas(book, ideas, tape):
     book = load_book()
     now = datetime.now(timezone.utc)
     wrote = False
@@ -2545,7 +2548,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-36", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-37", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
