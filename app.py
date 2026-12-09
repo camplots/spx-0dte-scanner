@@ -1669,6 +1669,7 @@ def _lock_row(row, exit_debit, reason):
 def mark_open(book, tape, session_open):
     now = datetime.now(timezone.utc)
     contracts = tape.get("contracts") or []
+    book = load_book()
     changed = False
     for row in book["rows"]:
         if row.get("status") == "closed":
@@ -1691,14 +1692,28 @@ def mark_open(book, tape, session_open):
         if opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
         elapsed = (now - opened).total_seconds() / 60.0
-        hit = mark + 1e-9 >= float(row.get("takeProfit") or 0)
+        tp = row.get("takeProfit")
+        if row.get("entryBid") is None:
+            row["entryBid"] = mark
+            row["targetArmed"] = tp is not None and mark + 1e-9 < float(tp)
+            row["markNote"] = (
+                "Open. This bid is the purchase quote, not a sale."
+                if row["targetArmed"]
+                else "Open. The bid was already at the sell target when you bought, so it was not booked as a fill."
+            )
+            changed = True
+            continue
+        hit = bool(row.get("targetArmed")) and tp is not None and mark + 1e-9 >= float(tp)
         due = elapsed >= float(row.get("durationMin") or 0)
         track = session_open or bool(row.get("manual"))
-        if track and (hit or due):
-            _lock_row(row, mark, "target" if hit else "time")
+        if track and hit:
+            _lock_row(row, mark, "target")
+            row["markNote"] = ""
+        elif track and due:
+            _lock_row(row, mark, "time")
             row["markNote"] = ""
         elif due:
-            row["markNote"] = "Hold is over. It locks on the next cash-session bid, or lock the exit yourself."
+            row["markNote"] = "Hold is over. It locks on the next cash-session bid, or lock the sale yourself."
         else:
             row["markNote"] = ""
         changed = True
@@ -1923,7 +1938,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-2"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-3"}
 
 
 @app.get("/api/book")
