@@ -51,6 +51,7 @@ _LOCK = threading.Lock()
 _DISK = "/tmp/spy-desk-last.json"
 _BUNDLE = Path(__file__).resolve().parent / "data" / "spy_last.json"
 _SPY_FILE = Path(__file__).resolve().parent / "data" / "spy_minutes.json"
+_IV_FILE = Path(__file__).resolve().parent / "data" / "iv_minutes.json"
 _HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 _UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
 
@@ -1089,7 +1090,7 @@ def _session_open():
 
 
 def _ttl():
-    return 70 if _session_open() else 3 * 3600
+    return 50 if _session_open() else 15
 
 
 def _remember(payload):
@@ -1645,13 +1646,15 @@ def refit_book(book):
     return book
 
 
-def scan_payload():
+def scan_payload(force=False):
     with _LOCK:
         now = time.time()
         if now < _COOL["until"]:
             return _fallback("Next live read is on a cool-down.")
         cached = _saved()
-        if cached and cached.get("live") and now - _CACHE["at"] < _ttl():
+        if not force and cached and cached.get("live") and now - _CACHE["at"] < _ttl():
+            cached = dict(cached)
+            cached["book"] = load_book()
             return cached
         try:
             tape = load_tape()
@@ -1725,9 +1728,9 @@ def api_refit():
 
 
 @app.get("/api/scan")
-def api_scan():
+def api_scan(fresh: int = 0):
     try:
-        payload = scan_payload()
+        payload = scan_payload(force=bool(fresh))
         if isinstance(payload, dict) and "error" not in payload:
             payload["ivTape"] = iv_session_plot()
             payload["book"] = load_book()
@@ -1885,10 +1888,10 @@ function ingest(ideas){
   save();
 }
 
-async function run(){
+async function run(force){
   busy = true; paint();
   try {
-    const res = await fetch("/api/scan");
+    const res = await fetch("/api/scan" + (force ? "?fresh=1" : ""));
     let data = {};
     try { data = await res.json(); }
     catch { data = { error: res.status === 429 ? "CBOE delayed data is being used. Showing the stored chain if one is already loaded. The journal was not touched." : "Scan failed (" + res.status + ")" }; }
@@ -2275,11 +2278,11 @@ function bind(){
 }
 
 $("sound").onclick = () => { soundOn = !soundOn; paint(); };
-$("scan").onclick = () => run();
+$("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
-setInterval(() => { if (scan && scan.features && scan.features.marketOpen) run(); }, 60000);
+setInterval(() => { if (scan && scan.features && scan.features.marketOpen) run(false); }, 60000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(data => { if (data && Array.isArray(data.rows)) { book = data; if (!busy) paint(); } }).catch(() => {});
-run();
+run(true);
 </script>
 </body>
 </html>
