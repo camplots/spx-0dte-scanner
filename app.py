@@ -2279,10 +2279,13 @@ def manage_orders(book, tape):
                         })
                 elif elapsed >= float(order.get("entryWaitMin") or 3):
                     order["state"] = "cancelled"
-                    order["note"] = "Entry limit was not filled. Cancelled."
-                    _lock_row(row, float(row.get("debit") or 0), "unfilled")
-                    row["realizedReturn"] = 0.0
-                    row["profitLoss"] = 0.0
+                    order["note"] = "Entry limit was not filled. Cancelled. Not a trade."
+                    row["status"] = "cancelled"
+                    row["closeReason"] = "unfilled"
+                    row["closedTs"] = now.isoformat()
+                    row["exitDebit"] = None
+                    row["realizedReturn"] = None
+                    row["profitLoss"] = None
             changed = True
         elif order.get("state") == "filled":
             due = elapsed >= float(row.get("durationMin") or 0)
@@ -2343,14 +2346,14 @@ def _learn_return(value):
 
 
 def _maybe_refit(book):
-    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and row.get("realizedReturn") is not None]
     if len(closed) < 5:
         return book
     return refit_book(book)
 
 
 def refit_book(book):
-    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("closeReason") != "unfilled" and row.get("realizedReturn") is not None]
     frozen = [(row.get("id"), row.get("realizedReturn"), row.get("exitDebit")) for row in closed]
     if len(closed) < 5:
         book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": f"Need 5 closed marks. Have {len(closed)}. Nothing was refit."})
@@ -2548,7 +2551,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-40", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-41", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -3298,7 +3301,7 @@ function journal(){
       ${pathChart(r)}
       <form data-id="${r.id}"><input value="${now==null?"":now}" inputmode="decimal" aria-label="Close at"/><button class="solid" type="submit">Close Position</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open.</p>`;
-  const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : "Closed";
+  const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : r.closeReason==="unfilled" ? "Not filled" : "Closed";
   const closedHtml = closed.length ? closed.slice(0,40).map(r => {
     const n = pnl(r);
     const tone = n==null ? "muted" : n>=0 ? "call" : "put";
