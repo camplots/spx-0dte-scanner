@@ -1712,6 +1712,8 @@ def mark_open(book, tape, session_open):
         elif track and due:
             _lock_row(row, mark, "time")
             row["markNote"] = ""
+        elif not row.get("targetArmed"):
+            row["markNote"] = "Open. The bid was already at the sell target when you bought, so it is not booked as a fill."
         elif due:
             row["markNote"] = "Hold is over. It locks on the next cash-session bid, or lock the sale yourself."
         else:
