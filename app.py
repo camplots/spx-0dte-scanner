@@ -873,6 +873,16 @@ def analyze(tape, weights=None, prior=None):
         if not picked or picked["bid"] + 1e-9 >= picked["tp"]:
             continue
         g_per = c["gamma"] / ask
+        snap = _signal_snap(features, ofi, flow, {
+            "residual": c["residual"],
+            "align": align,
+            "flowAlign": flow_align,
+            "gammaPerDollar": g_per,
+            "moneyness": abs(c["strike"] - spot) / spot,
+            "absDelta": abs(c["delta"]),
+            "spreadPct": (c["ask"] - c["bid"]) / c["mid"] if c["mid"] else 0,
+            "volume": c.get("volume") or 0,
+        })
         score = (
             g_per * weights["gammaPerDollar"]
             - c["residual"] * weights["residual"]
@@ -880,10 +890,7 @@ def analyze(tape, weights=None, prior=None):
             + max(align, 0) * weights["direction"]
             + max(flow_align, 0) * weights.get("flow", 12)
             + max(features["ivRvGap"], 0) * weights["ivRv"]
-            + _discovered_score(weights, {
-                "range30": range30, "atmIv": atm_iv, "skew": features["ivSkew"],
-                "pcVolume": features["pcVolume"], "moneyness": abs(c["strike"] - spot) / spot,
-            })
+            + _discovered_score(weights, snap)
         )
         thesis = (
             f"residual {c['residual'] * 100:.1f} vol pts vs the fit · "
@@ -919,19 +926,7 @@ def analyze(tape, weights=None, prior=None):
             "netDelta": r3(c["delta"]),
             "residual": c["residual"],
             "thesis": thesis,
-            "snap": {
-                "residual": r3(c["residual"]),
-                "ivRvGap": r3(features["ivRvGap"]),
-                "directionAlign": r3(align),
-                "flowAlign": r3(flow_align),
-                "gammaPerDollar": r3(g_per),
-                "expectedReturn": r3(picked["ev"]),
-                "range30": r3(range30),
-                "atmIv": r3(atm_iv),
-                "skew": r3(features["ivSkew"]),
-                "pcVolume": r3(features["pcVolume"]),
-                "moneyness": r3(abs(c["strike"] - spot) / spot),
-            },
+            "snap": snap,
         }
         (singles if picked["ev"] >= hurdle else bench).append(idea)
 
@@ -975,6 +970,16 @@ def analyze(tape, weights=None, prior=None):
                     )
                     structure = "straddle" if abs(call["strike"] - put["strike"]) < spot * 0.004 else "strangle"
                     residual = (call["residual"] + put["residual"]) / 2
+                    snap = _signal_snap(features, ofi, flow, {
+                        "residual": residual,
+                        "align": 0,
+                        "flowAlign": 0,
+                        "gammaPerDollar": gamma / debit,
+                        "moneyness": abs(call["strike"] - spot) / spot,
+                        "absDelta": abs(net_delta),
+                        "spreadPct": ((call["ask"] - call["bid"]) + (put["ask"] - put["bid"])) / debit if debit else 0,
+                        "volume": (call.get("volume") or 0) + (put.get("volume") or 0),
+                    })
                     idea = {
                         "id": f"{structure}-{call['strike']}c{cq}-{put['strike']}p{pq}",
                         "kind": structure,
@@ -995,7 +1000,7 @@ def analyze(tape, weights=None, prior=None):
                         ),
                         "requiredMove": need,
                         "band": band,
-                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8 + _discovered_score(weights, {"range30": range30, "atmIv": atm_iv, "skew": features["ivSkew"], "pcVolume": features["pcVolume"], "moneyness": abs(call["strike"] - spot) / spot, "netDelta": net_delta}),
+                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8 + _discovered_score(weights, snap),
                         "netDelta": r3(net_delta),
                         "residual": residual,
                         "thesis": (
@@ -1005,19 +1010,7 @@ def analyze(tape, weights=None, prior=None):
                             + (" Live IV is above its 3-session average, so the band is opened." if flex > 0 else "")
                             + (" The last 5 minutes are a realized spike versus the implied reference." if spike_now and flex <= 0 else "")
                         ),
-                        "snap": {
-                            "residual": r3(residual),
-                            "ivRvGap": r3(features["ivRvGap"]),
-                            "directionAlign": 0,
-                            "gammaPerDollar": r3(gamma / debit),
-                            "expectedReturn": r3(ev),
-                            "range30": r3(range30),
-                            "atmIv": r3(atm_iv),
-                            "skew": r3(features["ivSkew"]),
-                            "pcVolume": r3(features["pcVolume"]),
-                            "moneyness": r3(abs(call["strike"] - spot) / spot),
-                            "netDelta": r3(net_delta),
-                        },
+                        "snap": snap,
                     }
                     (combos if ev >= hurdle else bench).append(idea)
     combos.sort(key=lambda i: i["score"], reverse=True)
@@ -1751,6 +1744,37 @@ _BOOK = Path(__file__).resolve().parent / "data" / "book.json"
 _DISCOVERED_KEYS = ("range30", "atmIv", "skew", "pcVolume", "moneyness")
 
 
+def _signal_snap(features, ofi, flow, extra):
+    open_min = 0.0
+    if features.get("marketOpen"):
+        open_min = max(0.0, 390.0 - float(features.get("minutesToClose") or 0))
+    return {
+        "residual": r3(extra.get("residual") or 0),
+        "ivRvGap": r3(features.get("ivRvGap") or 0),
+        "directionAlign": r3(extra.get("align") or 0),
+        "flowAlign": r3(extra.get("flowAlign") or 0),
+        "gammaPerDollar": r3(extra.get("gammaPerDollar") or 0),
+        "range30": r3(features.get("range30") or 0),
+        "atmIv": r3(features.get("atmIv") or 0),
+        "skew": r3(features.get("ivSkew") or 0),
+        "pcVolume": r3(features.get("pcVolume") or 0),
+        "moneyness": r3(extra.get("moneyness") or 0),
+        "absDelta": r3(extra.get("absDelta") or 0),
+        "spreadPct": r3(extra.get("spreadPct") or 0),
+        "contractVolume": r3(extra.get("volume") or 0),
+        "ret5": r3(features.get("ret5") or 0),
+        "ret15": r3(features.get("ret15") or 0),
+        "ret30": r3(features.get("ret30") or 0),
+        "ofiScore": r3((ofi or {}).get("score") or 0),
+        "flowLead": r3((flow or {}).get("lead") or 0),
+        "minutesFromOpen": r3(open_min),
+        "minutesToExpiry": r3(features.get("minutesToExpiry") or 0),
+        "rvSpike": 1.0 if features.get("rvSpike") else 0.0,
+        "ivFlex": r3(features.get("ivFlex") or 0),
+        "cheapness": r3(max(float(features.get("forecastVol") or 0) - float(features.get("atmIv") or 0), 0)),
+    }
+
+
 def _discovered_score(weights, values):
     found = weights.get("discovered") if isinstance(weights.get("discovered"), dict) else {}
     total = 0.0
@@ -1784,12 +1808,13 @@ def load_book():
             pass
     discovered = {}
     raw_d = data.get("discovered") if isinstance(data.get("discovered"), dict) else {}
-    for key in _DISCOVERED_KEYS:
+    for key, value in raw_d.items():
         try:
-            discovered[key] = float(raw_d.get(key) or 0)
+            discovered[str(key)] = float(value)
         except (TypeError, ValueError):
-            discovered[key] = 0.0
-    return {"rows": rows[:400], "weights": weights, "discovered": discovered, "notes": notes[:40]}
+            continue
+    search = data.get("search") if isinstance(data.get("search"), list) else []
+    return {"rows": rows[:400], "weights": weights, "discovered": discovered, "notes": notes[:40], "search": search[:40]}
 
 
 _BOOK_LOCK = threading.Lock()
@@ -2045,22 +2070,50 @@ def refit_book(book):
             continue
         nxt[key] = max(2.0, min(80.0, nxt[key] * (1.06 if direction > 0 else 0.94)))
     nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + 0.008) if len(win) < len(lose) else max(0.03, nxt["minExpectedReturn"] - 0.004)
-    found = dict(book.get("discovered") or {})
     ys = [float(row["realizedReturn"]) for row in closed]
-    notes = []
+    keys = sorted({key for row in closed for key in (row.get("snap") or {}) if key != "expectedReturn"})
+
+    def series(name):
+        if "*" in name:
+            left, right = name.split("*", 1)
+            return [float((row.get("snap") or {}).get(left) or 0) * float((row.get("snap") or {}).get(right) or 0) for row in closed]
+        return [float((row.get("snap") or {}).get(name) or 0) for row in closed]
+
+    def vary(xs):
+        return max(xs) - min(xs) if xs else 0
+
+    search = []
+    found = {}
+    for key in keys:
+        xs = series(key)
+        if vary(xs) < 1e-6:
+            search.append({"key": key, "rho": None, "kept": False, "why": "no variation"})
+            continue
+        rho = _pearson(xs, ys)
+        if rho is None or abs(rho) < 0.35:
+            search.append({"key": key, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+            continue
+        found[key] = round(max(-8.0, min(8.0, rho * 6)), 3)
+        search.append({"key": key, "rho": round(rho, 2), "kept": True, "why": "kept"})
     if len(closed) >= 8:
-        for key in _DISCOVERED_KEYS:
-            rho = _pearson([float((row.get("snap") or {}).get(key) or 0) for row in closed], ys)
-            if rho is None or abs(rho) < 0.35:
-                found[key] = 0.0
-                continue
-            found[key] = round(max(-8.0, min(8.0, rho * 6)), 3)
-            notes.append(f"{key} correlation {rho:.2f} is now in the score")
+        moving = sorted(keys, key=lambda key: vary(series(key)), reverse=True)[:6]
+        for i, left in enumerate(moving):
+            for right in moving[i + 1:]:
+                name = f"{left}*{right}"
+                xs = series(name)
+                if vary(xs) < 1e-6:
+                    continue
+                rho = _pearson(xs, ys)
+                if rho is None or abs(rho) < 0.35:
+                    search.append({"key": name, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+                    continue
+                found[name] = round(max(-8.0, min(8.0, rho * 6)), 3)
+                search.append({"key": name, "rho": round(rho, 2), "kept": True, "why": "kept"})
     book["weights"] = nxt
     book["discovered"] = found
-    text = f"Refit on {len(closed)} locked marks ({len(win)} winners / {len(lose)} losers). Prior marks were not rewritten."
-    if notes:
-        text += " " + " ".join(notes)
+    book["search"] = search[:40]
+    kept = [row["key"] for row in search if row.get("kept")]
+    text = f"Searched {len(search)} signals on {len(closed)} locked marks. Kept {len(kept)}: {', '.join(kept) if kept else 'none'}. Prior marks were not rewritten."
     book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": text})
     book["notes"] = book["notes"][:40]
     for row, (rid, ret, exit_debit) in zip(closed, frozen):
@@ -2783,14 +2836,12 @@ function refit(){
 
 function learning(){
   const closed = book.rows.filter(r => r.status==="closed");
-  const keys = ["residual","ivRvGap","directionAlign","flowAlign","gammaPerDollar","range30","atmIv","skew","pcVolume","moneyness"];
-  const corr = keys.map(key => ({key, rho: pearson(closed.map(r => (r.snap||{})[key]||0), closed.map(r => r.realizedReturn||0)), n: closed.length}));
   const weights = Object.entries(book.weights||{}).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
-  const found = Object.entries(book.discovered||{}).filter(([,v]) => Math.abs(Number(v)) > 0).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
-  const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
+  const search = (book.search || []).slice().sort((a,b) => Number(b.kept) - Number(a.kept) || Math.abs(b.rho||0) - Math.abs(a.rho||0));
+  const rows = search.length ? search.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.rho==null?"—":Number(r.rho).toFixed(2)} · ${r.kept?"kept":"dropped"}</span></div>`).join("") : `<p class="empty">No search yet. It runs after 5 locked results. New trades store the wider snap.</p>`;
   const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
-  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">This runs when a trade closes, once 5 results are locked. It nudges these weights from winners versus losers. It does not rewrite a locked result. The button does the same thing.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div>${found?`<h2 style="margin-top:14px">Discovered</h2><div style="display:grid;gap:8px;font-family:IBM Plex Mono,monospace;font-size:14px">${found}</div>`:""}<button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
-    <div class="card"><h2>What the book actually paid</h2><p class="muted">Pearson of the snapshot frozen at entry versus the locked return. A strong reading is a pathway. It is not used to edit old P&L.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
+  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">On a close, once 5 results are locked, it searches every stored signal and the products of the ones that move. A correlation of 0.35 or more is kept and used on the next scan. It does not rewrite a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Search again</button></div>
+    <div class="card"><h2>Signal search</h2><p class="muted">${closed.length} locked. Pearson of the entry snap versus the locked return.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
 }
 
 function report(){
