@@ -1198,8 +1198,119 @@ def _front_expiry_code(codes):
     return ordered[-1] if ordered else None
 
 
+def _occ_date(symbol):
+    text = str(symbol or "")
+    for i in range(len(text) - 6):
+        chunk = text[i:i + 6]
+        if chunk.isdigit() and i + 6 < len(text) and text[i + 6] in "CP":
+            return chunk
+    return None
+
+
+def _yahoo_tape():
+    """15-minute delayed SPX bids and asks. The index last sale is not the quote."""
+    cj = CookieJar()
+    opener = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(cj))
+
+    def get(url):
+        req = urllib.request.Request(url, headers={"User-Agent": _UA, "Accept": "application/json,text/plain,*/*"})
+        with opener.open(req, timeout=25) as res:
+            return res.read()
+
+    try:
+        get("https://fc.yahoo.com")
+    except Exception:
+        pass
+    crumb = get("https://query1.finance.yahoo.com/v1/test/getcrumb").decode().strip()
+    if not crumb or crumb.startswith("<"):
+        return None
+    raw = get("https://query2.finance.yahoo.com/v7/finance/options/%5ESPX?crumb=" + urllib.parse.quote(crumb))
+    result = json.loads(raw)["optionChain"]["result"][0]
+    block = (result.get("options") or [None])[0]
+    if not block:
+        return None
+    rows = []
+    for side, right in (("calls", "call"), ("puts", "put")):
+        for row in block.get(side) or []:
+            bid = float(row.get("bid") or 0)
+            ask = float(row.get("ask") or 0)
+            strike = float(row.get("strike") or 0)
+            if strike <= 0 or bid <= 0 or ask < bid:
+                continue
+            rows.append({
+                "strike": strike,
+                "right": right,
+                "bid": bid,
+                "ask": ask,
+                "last": float(row.get("lastPrice") or 0),
+                "volume": float(row.get("volume") or 0),
+                "openInterest": float(row.get("openInterest") or 0),
+                "symbol": str(row.get("contractSymbol") or ""),
+                "quoted": True,
+            })
+    by_strike = {}
+    for row in rows:
+        by_strike.setdefault(row["strike"], {})[row["right"]] = row
+    forwards = []
+    for strike, sides in by_strike.items():
+        call, put = sides.get("call"), sides.get("put")
+        if not call or not put:
+            continue
+        call_mid = (call["bid"] + call["ask"]) / 2
+        put_mid = (put["bid"] + put["ask"]) / 2
+        width = (call["ask"] - call["bid"]) + (put["ask"] - put["bid"])
+        if call_mid <= 0.05 or put_mid <= 0.05 or width > max(call_mid, put_mid):
+            continue
+        forwards.append((abs(call_mid - put_mid), strike + call_mid - put_mid))
+    if len(forwards) < 3:
+        return None
+    forwards.sort()
+    spot = median([fwd for _, fwd in forwards[:8]])
+    if not spot or spot < 1000:
+        return None
+    code = next((d for d in (_occ_date(row["symbol"]) for row in rows) if d), None)
+    if not code:
+        return None
+    exp_local = datetime.strptime("20" + code, "%Y%m%d").replace(hour=16, minute=0, tzinfo=ET)
+    now = datetime.now(ET)
+    if exp_local <= now:
+        return None
+    t_exp = max((exp_local - now).total_seconds() / 60.0, 1.0) / YEAR_MIN
+    contracts = []
+    for row in rows:
+        if abs(row["strike"] - spot) / spot > 0.04:
+            continue
+        mid = (row["bid"] + row["ask"]) / 2
+        iv = implied_vol(spot, row["strike"], t_exp, mid, row["right"])
+        if not iv:
+            continue
+        contracts.append({**row, "iv": iv})
+    if len(contracts) < 20:
+        return None
+    fetched = datetime.now(timezone.utc)
+    stamp = fetched.astimezone(ET).strftime("%Y-%m-%dT%H:%M:%S")
+    return {
+        "spot": spot,
+        "closes": [spot],
+        "volumes": [0.0],
+        "expiration": int(exp_local.timestamp()),
+        "contracts": contracts,
+        "asOf": fetched.isoformat(),
+        "quoteTime": stamp,
+        "spotTime": stamp,
+        "source": "yahoo-15m",
+        "expiryCode": code,
+    }
+
+
 def load_tape():
-    """CBOE delayed SPX chain for the nearest expiry, plus the real SPX minute bars."""
+    """Yahoo 15-minute SPX bids and asks. CBOE is only the fallback."""
+    try:
+        tape = _yahoo_tape()
+        if tape:
+            return tape
+    except Exception:
+        pass
     try:
         data = _cboe_json("https://cdn-api.cboe.com/api/global/delayed_quotes/options/_SPX.json")
         payload = data.get("data") or {}
@@ -1709,33 +1820,40 @@ def scan_payload(force=False):
         payload["flow"].pop("holdPrior", None)
         payload["source"] = tape.get("source", "cboe-delayed")
         payload["contractCount"] = len(tape["contracts"])
-        payload["live"] = payload["source"] == "cboe-delayed"
+        payload["live"] = payload["source"] in ("cboe-delayed", "yahoo-15m")
         if payload["live"]:
             mark_open(book, tape, bool(payload["features"].get("marketOpen")))
-            quote = _quote_dt(tape.get("quoteTime"))
-            if payload["features"].get("marketOpen"):
-                record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
-                record_iv_minute(tape)
-                payload["notice"] = f"Last CBOE print is {_fmt_et(quote)}." if quote else ""
-            elif quote:
-                stamp = _fmt_et(quote)
-                seen = _LAST_QUOTE["t"]
-                moved = seen != quote.isoformat()
-                _LAST_QUOTE["t"] = quote.isoformat()
-                stale = quote.date() != datetime.now(ET).date()
-                if not seen:
-                    payload["notice"] = f"Last CBOE print is {stamp}." + (" The cash session has not printed a newer SPX quote." if stale else "")
-                elif moved:
-                    payload["notice"] = f"Print moved. Last CBOE print is {stamp}."
-                else:
-                    payload["notice"] = f"Scan read CBOE again. Print unchanged: {stamp}."
-                if stale:
-                    payload["features"]["sameDay"] = False
-                    payload["features"]["expiryLabel"] = stamp
+            if payload["source"] == "yahoo-15m":
+                if payload["features"].get("marketOpen"):
+                    record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
+                    record_iv_minute(tape)
+                spot = payload["features"]["spot"]
+                payload["notice"] = f"Yahoo bid/ask, about 15 minutes delayed. Underlying is the forward from this chain, {spot:.2f}, not the index last sale."
             else:
-                payload["notice"] = "Cash session is closed. Chain is the delayed CBOE read. Open recommendations are not written until the session is open. A locked result is not rewritten."
-            if quote:
-                payload["notice"] = (payload.get("notice") or "").rstrip() + " Underlying used is this print, not a later futures quote."
+                quote = _quote_dt(tape.get("quoteTime"))
+                if payload["features"].get("marketOpen"):
+                    record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
+                    record_iv_minute(tape)
+                    payload["notice"] = f"Last CBOE print is {_fmt_et(quote)}." if quote else ""
+                elif quote:
+                    stamp = _fmt_et(quote)
+                    seen = _LAST_QUOTE["t"]
+                    moved = seen != quote.isoformat()
+                    _LAST_QUOTE["t"] = quote.isoformat()
+                    stale = quote.date() != datetime.now(ET).date()
+                    if not seen:
+                        payload["notice"] = f"Last CBOE print is {stamp}." + (" The cash session has not printed a newer SPX quote." if stale else "")
+                    elif moved:
+                        payload["notice"] = f"Print moved. Last CBOE print is {stamp}."
+                    else:
+                        payload["notice"] = f"Scan read CBOE again. Print unchanged: {stamp}."
+                    if stale:
+                        payload["features"]["sameDay"] = False
+                        payload["features"]["expiryLabel"] = stamp
+                else:
+                    payload["notice"] = "Cash session is closed. Chain is the delayed CBOE read. Open recommendations are not written until the session is open. A locked result is not rewritten."
+                if quote:
+                    payload["notice"] = (payload.get("notice") or "").rstrip() + " Underlying used is this print, not a later futures quote."
         else:
             payload["notice"] = "CBOE did not return a chain. Showing the stored chain. The book was not changed."
         payload["book"] = load_book()
