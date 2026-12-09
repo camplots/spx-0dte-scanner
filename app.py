@@ -2493,7 +2493,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-25", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-26", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2904,7 +2904,7 @@ function card(idea, muted){
         <div class="stat"><span>Take profit</span><b class="call">${money(idea.takeProfit)}</b></div>
         <div class="stat"><span>If target hits</span><b>${money((idea.takeProfit-idea.debit)*100)}</b></div>
       </div>
-      <p class="note">Hold ${idea.durationMin} min. ${idea.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
+        <div class="stat"><span>Hold</span><b>${idea.durationMin} min</b></div>
       <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
     </div></article>`;
 }
@@ -2944,7 +2944,7 @@ function logicList(){
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
       <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
       <li>Implied vol is stored from the chain once a minute while the cash session is open. The reference average is those stored minutes only. It is not filled in.</li>
-      <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
+      <li>A single is capped at 25 minutes because it is unhedged. A strangle or straddle is capped at 40 minutes, or the session cap, whichever is smaller. The session cap is the time left, between 8 and 60 minutes. It closes earlier if a later chain's bid is at the take-profit. Sample fill keeps 3 to 5 open and will not open a trade with under 50 minutes to the close, or if the hold would not finish with 20 minutes left.</li>
       <li>A name you take stores the ask you paid, the sell target, and the legs. Those do not change. A later chain updates only the bid. It closes when a later chain's bid is at the target, not on the chain you bought. A locked result is not rewritten. Refit changes the weights the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
@@ -3158,7 +3158,6 @@ function journal(){
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
         <div class="stat"><span>Profit/loss</span><b class="${tone}">${n==null?"—":money(n)}</b></div>
       </div>
-      <p class="note">${n==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − ask "+money(r.debit)+") × $100. Mid is not used."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
