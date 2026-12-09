@@ -845,17 +845,17 @@ def analyze(tape, weights=None, prior=None):
         return bid, ask, half, wide
 
     singles, bench = [], []
-    pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 4 and 0.03 <= abs(c["delta"]) <= 0.62]
+    pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 0.8 and 0.03 <= abs(c["delta"]) <= 0.45]
     pool.sort(key=lambda c: abs(abs(c["delta"]) - 0.22))
     for c in pool[:40]:
         bid, ask, half, wide = quote(c)
-        if wide or ask <= 0 or ask < 0.08 * scale or ask > 3.4 * scale:
+        if wide or ask <= 0 or ask < 0.08 * scale or ask > 0.8 * scale:
             continue
         align = direction if c["right"] == "call" else -direction
         flow_align = (flow["optImpulse"] if c["right"] == "call" else -flow["optImpulse"]) if flow["ready"] else 0
         horizons = []
-        for mins in (10, 15, 25, 40, 60):
-            m = min(mins, hold_cap)
+        for mins in (10, 15, 25):
+            m = min(mins, hold_cap, 25)
             if m >= 8 and m not in horizons:
                 horizons.append(m)
         picked = None
@@ -920,8 +920,8 @@ def analyze(tape, weights=None, prior=None):
             "estProb": r3(picked["prob"]),
             "durationMin": picked["duration"],
             "holdReason": (
-                f"Hold {picked['duration']} min. Same-day cap is {hold_cap} min: time left, never over 60, longer only if live IV is above the 3-session average. "
-                f"Tried 10, 15, 25, 40 and 60 and kept the one with the best expected return. "
+                f"Hold {picked['duration']} min. A single is capped at 25 min because it is unhedged. "
+                f"Tried 10, 15 and 25 and kept the one with the best expected return. "
                 f"Closes earlier if a later chain's bid is at ${picked['tp']:.2f}."
             ),
             "requiredMove": picked["need"],
@@ -954,7 +954,7 @@ def analyze(tape, weights=None, prior=None):
                     sell = cq * bid_c + pq * bid_p
                     if debit < 0.3 * scale or debit > 4.5 * scale:
                         continue
-                    duration = min(20, hold_cap)
+                    duration = min(40, hold_cap)
                     band = band_for(duration)
                     gamma = cq * call["gamma"] + pq * put["gamma"]
                     sized = target_inside(debit, abs(net_delta), gamma, spot, band, scale)
@@ -999,7 +999,7 @@ def analyze(tape, weights=None, prior=None):
                         "estProb": r3(prob),
                         "durationMin": duration,
                         "holdReason": (
-                            f"Hold {duration} min. A strangle or straddle is capped at 20 min or the session cap ({hold_cap}), whichever is smaller. "
+                            f"Hold {duration} min. A strangle or straddle is capped at 40 min or the session cap ({hold_cap}), whichever is smaller. "
                             f"Closes earlier if a later chain's bid is at ${tp:.2f}."
                         ),
                         "requiredMove": need,
@@ -2307,7 +2307,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-15", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-16", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2731,7 +2731,7 @@ function logicList(){
     <p class="note">Chain ATM ${live} · 5m realized ${rv} · 3-session implied average ${avg} · hurdle ${pct(scan.hurdle,1)} · forecast ${pct(f.forecastVol,1)}${v.spike?" · realized spike is in the path":""}${v.flex>0?" · higher IV has opened the band":""}</p>
     <ul class="muted" style="font-size:14px;padding-left:18px;display:grid;gap:8px">
       <li>SPX front expiry from the delayed CBOE chain. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
-      <li>Dollar limits scale with the index. On SPX a single is about $0.60 to $40, a combo leg about $1 to $24, and the combo debit about $3 to $45. Delta gates are unchanged.</li>
+      <li>Dollar limits scale with the index. A single is cheap only, about $0.60 to $8, because it is unhedged. A combo leg is about $1 to $24, and the combo debit about $3 to $45.</li>
       <li>You pay the ask. The exit is haircut by half the spread. A spread wider than 40% of the mid is dropped.</li>
       <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
@@ -2918,6 +2918,15 @@ function chain(){
   </div>${ofiCard()}${volChart(scan.volTape)}<div class="chain" style="margin-top:14px"><div class="pair head"><span>Call</span><span class="k">Strike</span><span class="put">Put</span></div>${pairs}</div>`;
 }
 
+function left(row){
+  const opened = new Date(row.ts).getTime();
+  const end = opened + (Number(row.durationMin) || 0) * 60000;
+  const ms = end - Date.now();
+  if (!isFinite(ms) || ms <= 0) return "0:00";
+  const m = Math.floor(ms / 60000), s = Math.floor((ms % 60000) / 1000);
+  return m + ":" + String(s).padStart(2, "0");
+}
+
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
@@ -2932,7 +2941,7 @@ function journal(){
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
         <div class="stat"><span>$ up / down</span><b class="${tone}">${up==null?"—":money(up)}</b></div>
       </div>
-      <p class="note">Hold ${r.durationMin} min. ${r.holdReason || "Closes when a later bid hits the target, or when the hold ends."}</p>
+      <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open. Take a name on Trades and it moves here.</p>`;
@@ -3033,6 +3042,13 @@ $("sound").onclick = () => { soundOn = !soundOn; paint(); };
 $("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
 setInterval(() => { if (!busy) run(true); }, 60000);
+setInterval(() => {
+  if (tab !== "journal") return;
+  (book.rows || []).filter(r => r.status === "open").forEach(r => {
+    const el = document.querySelector(`[data-left="${r.id}"]`);
+    if (el) el.textContent = left(r);
+  });
+}, 1000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(async data => {
   const local = loadBook();
   if ((local.rows || []).length) book = local;
