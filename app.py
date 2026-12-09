@@ -816,9 +816,11 @@ def analyze(tape, weights=None, prior=None):
         return min(forecast_move, range_cap)
 
     def quote(c):
-        bid = c["bid"] if c["bid"] > 0 else c["mid"]
-        ask = c["ask"] if c["ask"] > bid else c["mid"]
-        half = max(ask - bid, 0) / 2
+        bid = float(c.get("bid") or 0)
+        ask = float(c.get("ask") or 0)
+        if bid <= 0 or ask <= bid:
+            return 0.0, 0.0, 0.0, True
+        half = (ask - bid) / 2
         wide = c["mid"] > 0 and (ask - bid) > c["mid"] * 0.4
         return bid, ask, half, wide
 
@@ -826,8 +828,8 @@ def analyze(tape, weights=None, prior=None):
     pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 4 and 0.03 <= abs(c["delta"]) <= 0.62]
     pool.sort(key=lambda c: abs(abs(c["delta"]) - 0.22))
     for c in pool[:40]:
-        _, ask, half, wide = quote(c)
-        if wide or ask < 0.08 * scale or ask > 3.4 * scale:
+        bid, ask, half, wide = quote(c)
+        if wide or ask <= 0 or ask < 0.08 * scale or ask > 3.4 * scale:
             continue
         align = direction if c["right"] == "call" else -direction
         flow_align = (flow["optImpulse"] if c["right"] == "call" else -flow["optImpulse"]) if flow["ready"] else 0
@@ -851,8 +853,8 @@ def analyze(tape, weights=None, prior=None):
                 ask, tp, 80,
             )
             if picked is None or ev > picked["ev"]:
-                picked = {"duration": duration, "band": band, "tp": tp, "need": need, "ev": ev, "prob": prob, "theta": theta_drag}
-        if not picked:
+                picked = {"duration": duration, "band": band, "tp": tp, "need": need, "ev": ev, "prob": prob, "theta": theta_drag, "bid": bid}
+        if not picked or picked["bid"] + 1e-9 >= picked["tp"]:
             continue
         g_per = c["gamma"] / ask
         score = (
@@ -885,6 +887,7 @@ def analyze(tape, weights=None, prior=None):
             "label": f"{c['strike']:g} {'Call' if c['right'] == 'call' else 'Put'}",
             "legs": [{"right": c["right"], "strike": c["strike"], "qty": 1, "mid": c["mid"], "delta": c["delta"]}],
             "debit": r2(ask),
+            "sellBid": r2(bid),
             "takeProfit": picked["tp"],
             "expectedReturn": r3(picked["ev"]),
             "estProb": r3(picked["prob"]),
@@ -923,11 +926,12 @@ def analyze(tape, weights=None, prior=None):
                     net_delta = cq * call["delta"] + pq * put["delta"]
                     if abs(net_delta) > 0.12:
                         continue
-                    _, ask_c, half_c, wide_c = quote(call)
-                    _, ask_p, half_p, wide_p = quote(put)
+                    bid_c, ask_c, half_c, wide_c = quote(call)
+                    bid_p, ask_p, half_p, wide_p = quote(put)
                     if wide_c or wide_p:
                         continue
                     debit = cq * ask_c + pq * ask_p
+                    sell = cq * bid_c + pq * bid_p
                     if debit < 0.3 * scale or debit > 4.5 * scale:
                         continue
                     duration = min(20, hold_cap)
@@ -937,6 +941,8 @@ def analyze(tape, weights=None, prior=None):
                     if not sized:
                         continue
                     tp, need = sized
+                    if sell + 1e-9 >= tp:
+                        continue
                     theta_drag = (abs(call["thetaPerMin"]) * cq + abs(put["thetaPerMin"]) * pq) * duration
                     ev, prob = mc_book(
                         rng, spot, t_exp, duration, forecast, 0.22 * cheapness, spike_mult, 0,
@@ -957,6 +963,7 @@ def analyze(tape, weights=None, prior=None):
                             {"right": "put", "strike": put["strike"], "qty": pq, "mid": put["mid"], "delta": put["delta"]},
                         ],
                         "debit": r2(debit),
+                        "sellBid": r2(sell),
                         "takeProfit": tp,
                         "expectedReturn": r3(ev),
                         "estProb": r3(prob),
@@ -1940,7 +1947,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-3"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-4"}
 
 
 @app.get("/api/book")
@@ -1977,6 +1984,11 @@ def api_take(body: dict = Body(...)):
     book = load_book()
     if not idea:
         book["error"] = "That name is not on the last scan. Scan again, then take it."
+        return book
+    sell = idea.get("sellBid")
+    target = idea.get("takeProfit")
+    if sell is not None and target is not None and float(sell) + 1e-9 >= float(target):
+        book["error"] = "The bid is already at the sell target. Not a trade."
         return book
     taken = dict(idea)
     taken["manual"] = True
