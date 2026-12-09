@@ -2124,6 +2124,10 @@ def _pearson(xs, ys):
     return num / den if den else 0.0
 
 
+def _learn_return(value):
+    return max(-0.15, min(0.15, float(value)))
+
+
 def _maybe_refit(book):
     closed = [row for row in book.get("rows") or [] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
     if len(closed) < 5:
@@ -2139,8 +2143,11 @@ def refit_book(book):
         book["notes"] = book["notes"][:40]
         save_book(book)
         return book
-    win = [row for row in closed if row["realizedReturn"] > 0.08]
-    lose = [row for row in closed if row["realizedReturn"] < -0.08]
+    win = [row for row in closed if _learn_return(row["realizedReturn"]) > 0.08]
+    lose = [row for row in closed if _learn_return(row["realizedReturn"]) < -0.08]
+    n = len(closed)
+    trust = max(0.0, min(1.0, (n - 5) / 35.0))
+    shrink = n / (n + 24.0)
 
     def mean_snap(rows, key):
         if not rows:
@@ -2162,9 +2169,18 @@ def refit_book(book):
         direction = edge if up else -edge
         if not math.isfinite(direction) or abs(direction) < 1e-6:
             continue
-        nxt[key] = max(2.0, min(80.0, nxt[key] * (1.06 if direction > 0 else 0.94)))
-    nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + 0.008) if len(win) < len(lose) else max(0.03, nxt["minExpectedReturn"] - 0.004)
-    ys = [float(row["realizedReturn"]) for row in closed]
+        step = 0.06 * trust
+        nxt[key] = max(2.0, min(80.0, nxt[key] * (1 + step if direction > 0 else 1 - step)))
+        base = DEFAULT_WEIGHTS.get(key)
+        if base:
+            span = 0.25 + 0.75 * trust
+            nxt[key] = max(base * (1 - span), min(base * (1 + span), nxt[key]))
+    hurdle_step = (0.008 if len(win) < len(lose) else 0.004) * trust
+    if len(win) < len(lose):
+        nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + hurdle_step)
+    else:
+        nxt["minExpectedReturn"] = max(0.03, nxt["minExpectedReturn"] - hurdle_step)
+    ys = [_learn_return(row["realizedReturn"]) for row in closed]
     keys = sorted({key for row in closed for key in (row.get("snap") or {}) if key != "expectedReturn"})
 
     def series(name):
@@ -2184,10 +2200,11 @@ def refit_book(book):
             search.append({"key": key, "rho": None, "kept": False, "why": "no variation"})
             continue
         rho = _pearson(xs, ys)
-        if rho is None or abs(rho) < 0.35:
-            search.append({"key": key, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+        shrunk = None if rho is None else rho * shrink
+        if shrunk is None or abs(shrunk) < 0.35:
+            search.append({"key": key, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "small sample" if rho and abs(rho) >= 0.35 else "under 0.35"})
             continue
-        found[key] = round(max(-8.0, min(8.0, rho * 6)), 3)
+        found[key] = round(max(-8.0, min(8.0, shrunk * 6 * trust)), 3)
         search.append({"key": key, "rho": round(rho, 2), "kept": True, "why": "kept"})
     if len(closed) >= 8:
         moving = sorted(keys, key=lambda key: vary(series(key)), reverse=True)[:6]
@@ -2198,16 +2215,17 @@ def refit_book(book):
                 if vary(xs) < 1e-6:
                     continue
                 rho = _pearson(xs, ys)
-                if rho is None or abs(rho) < 0.35:
-                    search.append({"key": name, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "under 0.35"})
+                shrunk = None if rho is None else rho * shrink
+                if shrunk is None or abs(shrunk) < 0.35:
+                    search.append({"key": name, "rho": None if rho is None else round(rho, 2), "kept": False, "why": "small sample" if rho and abs(rho) >= 0.35 else "under 0.35"})
                     continue
-                found[name] = round(max(-8.0, min(8.0, rho * 6)), 3)
+                found[name] = round(max(-8.0, min(8.0, shrunk * 6 * trust)), 3)
                 search.append({"key": name, "rho": round(rho, 2), "kept": True, "why": "kept"})
     book["weights"] = nxt
     book["discovered"] = found
     book["search"] = search[:40]
     kept = [row["key"] for row in search if row.get("kept")]
-    text = f"Searched {len(search)} signals on {len(closed)} locked marks. Kept {len(kept)}: {', '.join(kept) if kept else 'none'}. Prior marks were not rewritten."
+    text = f"Searched {len(search)} signals on {n} locked marks. A result is capped at 15% for learning, and the move is shrunk until 40 closes. Kept {len(kept)}: {', '.join(kept) if kept else 'none'}. Prior marks were not rewritten."
     book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": text})
     book["notes"] = book["notes"][:40]
     for row, (rid, ret, exit_debit) in zip(closed, frozen):
@@ -2313,7 +2331,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-20", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-21", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
