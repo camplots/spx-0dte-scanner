@@ -2499,7 +2499,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-32", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-33", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
@@ -2670,7 +2670,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   input { background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:12px; padding:8px 10px; width:7rem; font-family:"IBM Plex Mono",monospace; }
   svg { width:100%; height:200px; display:block; }
   #view { scroll-margin-top: 72px; }
-  h2.page { font-size:22px; margin:0 0 12px; color:var(--fg); }
+  .jcard h3 { margin:0; font-size:18px; }
+  .jcard .between { align-items:center; }
+  .jcard .stats { grid-template-columns:1fr 1fr; }
+  .jcard .meta { display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-top:10px; }
+  .jcard .meta p { margin:0; }
+  .jcard form { display:grid; grid-template-columns:1fr 1fr; gap:8px; align-items:stretch; margin-top:12px; }
+  .jcard form input, .jcard form button { width:100%; height:44px; }
 </style>
 </head>
 <body>
@@ -3177,24 +3183,27 @@ function journal(){
     const now = r.liveMark;
     const n = pnl(r);
     const tone = n==null ? "muted" : n>=0 ? "call" : "put";
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
-      <div class="stats" style="margin-top:10px">
+    return `<article class="card jcard"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
+      <div class="stats">
         <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Bid (sell)</span><b>${now==null?"—":money(now)}</b></div>
         <div class="stat"><span>Profit target</span><b class="call">${money(r.takeProfit)}</b></div>
         <div class="stat"><span>Profit/loss</span><b class="${tone}">${n==null?"—":money(n)}</b></div>
       </div>
-      <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
+      <div class="meta">
+        <p class="note">Time left <b data-left="${r.id}">${left(r)}</b></p>
+        <p class="note" style="text-align:right">${r.durationMin} min hold</p>
+      </div>
       ${r.order?`<p class="note">${r.order.state==="working_entry"?"Entry limit "+money(r.order.entryLimit)+" · on the book "+r.order.entryWaitMin+" min":r.order.state==="filled"?"Filled at the ask. Selling each option on its own.":r.order.note||r.order.state}</p>`:""}
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       ${pathChart(r)}
-      <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Close at</label><input value="${now==null?"":now}" inputmode="decimal"/><button class="solid" type="submit">Close Position</button></form></article>`;
+      <form data-id="${r.id}"><input value="${now==null?"":now}" inputmode="decimal" aria-label="Close at"/><button class="solid" type="submit">Close Position</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open.</p>`;
   const reason = r => r.closeReason==="target" ? "Sold at target" : r.closeReason==="time" ? "Hold ended" : r.closeReason==="manual" ? "Sold by you" : "Closed";
   const closedHtml = closed.length ? closed.slice(0,40).map(r => {
     const n = pnl(r);
     const tone = n==null ? "muted" : n>=0 ? "call" : "put";
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
+    return `<article class="card jcard"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${n==null?"—":money(n)}</p></div>
       <div class="between note" style="margin-top:8px"><span>Ask ${money(r.debit)} → bid ${money(r.exitDebit||0)}</span><span>${reason(r)} · ${r.durationMin} min</span></div>
       ${pathChart(r)}</article>`;
   }).join("") : `<p class="empty">No closed trades.</p>`;
