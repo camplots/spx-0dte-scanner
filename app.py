@@ -2516,7 +2516,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-42", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-43", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -3236,15 +3236,16 @@ function pathChart(row){
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled");
+  const recs = closed.filter(r => !r.sample && Number(r.expectedReturn) >= 0.04);
   const pnl = r => pnlOf(r.debit, r.status==="closed" ? r.exitDebit : r.liveMark, r.profitLoss);
-  const closedPnl = closed.map(pnl).filter(n => n!=null);
-  const total = closedPnl.reduce((s,n)=>s+n, 0);
-  const wins = closedPnl.filter(n => n>0).length;
+  const recPnl = recs.map(pnl).filter(n => n!=null);
+  const total = recPnl.reduce((s,n)=>s+n, 0);
+  const wins = recPnl.filter(n => n>0).length;
   const tiles = [
     ["Open", String(open.length)],
-    ["Closed", String(closed.length)],
-    ["Wins", closed.length ? wins+"/"+closed.length : "—"],
-    ["Profit/loss", closedPnl.length ? money(total) : "—"]
+    ["Closed", String(recs.length)],
+    ["Wins", recs.length ? wins+"/"+recs.length : "0"],
+    ["Profit/loss", recPnl.length ? money(total) : "—"]
   ];
   const openHtml = open.length ? open.map(r => {
     const now = r.liveMark;
@@ -3276,7 +3277,7 @@ function journal(){
   }).join("") : `<p class="empty">No closed trades.</p>`;
   return `<h2 class="page">Journal</h2>
     <div class="stats">${tiles.map(([k,v])=>`<div class="stat"><span>${k}</span><b class="${k==="Profit/loss"?(total>=0?"call":"put"):""}">${v}</b></div>`).join("")}</div>
-    <p class="muted" style="margin-top:10px">You pay the ask. You sell at the bid. Profit/loss is that bid minus that ask, times $100. Mid is not used.</p>
+    <p class="muted" style="margin-top:10px">The score is recommendations only. A trade counts if it cleared the 4% hurdle. Filler and unfilled limits do not.</p>
     <h2 style="margin-top:16px">Open · ${open.length}</h2>${openHtml}
     <h2 style="margin-top:16px">Closed · ${closed.length}</h2>${closedHtml}`;
 }
