@@ -1266,16 +1266,28 @@ def load_tape():
                 record_spy_minutes(stamps, closes)
         except Exception:
             pass
+        quote_dt = _quote_dt(quote_time)
+        quote_ts = int(quote_dt.timestamp()) if quote_dt else 0
+        aligned_c, aligned_v = [], []
+        for price, vol, stamp in zip(closes, volumes, stamps or [0] * len(closes)):
+            if quote_ts and stamp and stamp > quote_ts + 90:
+                continue
+            aligned_c.append(price)
+            aligned_v.append(vol)
+        if spot > 0 and (not aligned_c or abs(aligned_c[-1] - spot) / spot > 1e-8):
+            aligned_c.append(spot)
+            aligned_v.append(0.0)
         if spot > 0 and len(contracts) >= 20 and chosen:
             exp = datetime.strptime("20" + chosen, "%Y%m%d").replace(hour=21, tzinfo=timezone.utc)
             return {
                 "spot": spot,
-                "closes": closes or [spot],
-                "volumes": volumes or [0.0],
+                "closes": aligned_c or [spot],
+                "volumes": aligned_v or [0.0],
                 "expiration": int(exp.timestamp()),
                 "contracts": contracts,
-                "asOf": datetime.now(timezone.utc).isoformat(),
+                "asOf": quote_dt.astimezone(timezone.utc).isoformat() if quote_dt else datetime.now(timezone.utc).isoformat(),
                 "quoteTime": quote_time,
+                "spotTime": quote_time,
                 "source": "cboe-delayed",
                 "expiryCode": chosen,
             }
@@ -1722,6 +1734,8 @@ def scan_payload(force=False):
                     payload["features"]["expiryLabel"] = stamp
             else:
                 payload["notice"] = "Cash session is closed. Chain is the delayed CBOE read. Open recommendations are not written until the session is open. A locked result is not rewritten."
+            if quote:
+                payload["notice"] = (payload.get("notice") or "").rstrip() + " Underlying used is this print, not a later futures quote."
         else:
             payload["notice"] = "CBOE did not return a chain. Showing the stored chain. The book was not changed."
         payload["book"] = load_book()
