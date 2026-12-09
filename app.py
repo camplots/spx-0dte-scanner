@@ -2057,6 +2057,46 @@ def mark_open(book, tape, session_open):
     return book
 
 
+def fill_sample(book, payload, tape):
+    """Temporary. Keep 3 to 5 open by taking the best under-hurdle names. No late entries."""
+    features = payload.get("features") or {}
+    if not features.get("marketOpen"):
+        return book
+    to_close = features.get("minutesToClose")
+    if to_close is None or float(to_close) < 50:
+        payload["notice"] = (payload.get("notice") or "").rstrip() + " Sample fill is off: under 50 minutes to the close."
+        return book
+    book = load_book()
+    open_rows = [row for row in book["rows"] if row.get("status") != "closed"]
+    if len(open_rows) >= 3:
+        return book
+    need = 5 - len(open_rows)
+    held = {row.get("label") for row in open_rows}
+    pool = list(payload.get("ideas") or []) + list(payload.get("combos") or []) + list(payload.get("watch") or [])
+    pool.sort(key=lambda idea: float(idea.get("expectedReturn") or -9), reverse=True)
+    chosen = []
+    for idea in pool:
+        if len(chosen) >= need:
+            break
+        label = idea.get("label")
+        if not label or label in held:
+            continue
+        if float(idea.get("sellBid") or 0) + 1e-9 >= float(idea.get("takeProfit") or 0):
+            continue
+        duration = float(idea.get("durationMin") or 0)
+        if float(to_close) < duration + 20:
+            continue
+        idea = dict(idea)
+        idea["manual"] = True
+        idea["sample"] = True
+        chosen.append(idea)
+        held.add(label)
+    if chosen:
+        record_ideas(book, chosen, tape)
+        payload["notice"] = (payload.get("notice") or "").rstrip() + f" Sample fill took {len(chosen)} to hold 3 to 5 open."
+    return load_book()
+
+
 def record_ideas(book, ideas, tape):
     book = load_book()
     now = datetime.now(timezone.utc)
@@ -2102,6 +2142,7 @@ def record_ideas(book, ideas, tape):
             "liveMark": None,
             "markNote": "",
             "manual": bool(idea.get("manual")),
+            "sample": bool(idea.get("sample")),
             "entryQuote": str(tape.get("quoteTime") or tape.get("asOf") or ""),
             "order": {
                 "venue": "paper",
@@ -2410,6 +2451,7 @@ def scan_payload(force=False):
             if payload["source"] == "yahoo-15m":
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
+                    fill_sample(book, payload, tape)
                     record_iv_minute(tape)
                 spot = payload["features"]["spot"]
                 payload["notice"] = f"Yahoo bid/ask, about 15 minutes delayed. Underlying is the forward from this chain, {spot:.2f}, not the index last sale."
@@ -2417,6 +2459,7 @@ def scan_payload(force=False):
                 quote = _quote_dt(tape.get("quoteTime"))
                 if payload["features"].get("marketOpen"):
                     record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
+                    fill_sample(book, payload, tape)
                     record_iv_minute(tape)
                     payload["notice"] = f"Last CBOE print is {_fmt_et(quote)}." if quote else ""
                 elif quote:
@@ -2450,7 +2493,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-22", "store": "github" if _GH_TOKEN else "local", "broker": "paper"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-23", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "3-5"}
 
 
 @app.post("/api/book/merge")
