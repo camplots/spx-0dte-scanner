@@ -2548,7 +2548,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-38", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-39", "store": "github" if _GH_TOKEN else "local", "broker": "paper", "sample": "10"}
 
 
 @app.post("/api/book/merge")
@@ -2697,10 +2697,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .idea .body { padding:14px; width:100%; }
   .idea h3 { margin:0; font-size:18px; }
   .call { color:var(--call); } .put { color:var(--put); }
-  .rail { position:relative; height:64px; margin-top:8px; }
+  .rail { position:relative; height:64px; margin-top:8px; overflow:hidden; }
   .band { position:absolute; top:28px; height:8px; background:var(--raised); border-radius:99px; }
   .spotline { position:absolute; top:16px; width:1px; height:32px; background:var(--fg); }
   .dot { position:absolute; top:24px; width:12px; height:12px; border-radius:99px; transform:translateX(-50%); }
+  .chain { border:1px solid var(--line); border-radius:14px; overflow:auto; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
   table { width:100%; border-collapse:collapse; font-size:13px; min-width:640px; }
   th, td { text-align:left; padding:8px 10px; }
   th { color:var(--muted); font-weight:500; background:var(--raised); }
@@ -3025,7 +3027,7 @@ function rail(){
   const band = f.expectedMove30;
   const pad = Math.max(f.spot * Math.max(band*3, 0.012), 1);
   const lo = f.spot - pad, hi = f.spot + pad;
-  const x = (s) => ((s-lo)/(hi-lo))*100;
+  const x = (s) => Math.max(4, Math.min(96, ((s-lo)/(hi-lo))*100));
   const dots = ideas.flatMap(idea => idea.legs.map(leg =>
     `<div class="dot" style="left:${x(leg.strike)}%;background:${leg.right==="call"?"var(--call)":"var(--put)"}" title="${idea.label}"></div>`
   )).join("");
