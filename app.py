@@ -2083,6 +2083,7 @@ def record_ideas(book, ideas, tape):
             "label": label,
             "kind": idea.get("kind"),
             "debit": idea.get("debit"),
+            "entryAsk": idea.get("debit"),
             "takeProfit": idea.get("takeProfit"),
             "durationMin": idea.get("durationMin"),
             "holdReason": idea.get("holdReason") or "",
@@ -2312,7 +2313,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-18", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-19", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2703,8 +2704,8 @@ function card(idea, muted){
     <div class="body">
       <div class="between"><h3>${idea.label}</h3><p class="note">${muted?"Under hurdle":"Clears hurdle"}</p></div>
       <div class="stats" style="margin-top:10px">
-        <div class="stat"><span>Pay</span><b>${money(idea.debit)}</b></div>
-        <div class="stat"><span>Bid now</span><b>${money(idea.sellBid)}</b></div>
+        <div class="stat"><span>Pay (ask)</span><b>${money(idea.debit)}</b></div>
+        <div class="stat"><span>Bid (sell)</span><b>${money(idea.sellBid)}</b></div>
         <div class="stat"><span>Take profit</span><b class="call">${money(idea.takeProfit)}</b></div>
         <div class="stat"><span>If target hits</span><b>${money((idea.takeProfit-idea.debit)*100)}</b></div>
       </div>
@@ -2737,7 +2738,7 @@ function logicList(){
     <ul class="muted" style="font-size:14px;padding-left:18px;display:grid;gap:8px">
       <li>SPX front expiry from the delayed CBOE chain. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
       <li>Dollar limits scale with the index. A single is cheap only, about $0.60 to $8, because it is unhedged. A combo leg is about $1 to $24, and the combo debit about $3 to $45.</li>
-      <li>You pay the ask. The exit is haircut by half the spread. A spread wider than 40% of the mid is dropped.</li>
+      <li>You pay the ask. You sell at the bid. A recorded price is never the mid.</li>
       <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
       <li>Take-profit is cut until the move it needs sits inside the band. The band is the smaller of the forecast move and the recent range.</li>
@@ -2947,12 +2948,12 @@ function journal(){
     const tone = pnl==null ? "muted" : pnl>=0 ? "call" : "put";
     return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
-        <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
-        <div class="stat"><span>Bid now</span><b>${now==null?"—":money(now)}</b></div>
+        <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
+        <div class="stat"><span>Bid (sell)</span><b>${now==null?"—":money(now)}</b></div>
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
         <div class="stat"><span>Profit/loss</span><b class="${tone}">${pnl==null?"—":money(pnl)}</b></div>
       </div>
-      <p class="note">${pnl==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − paid "+money(r.debit)+") × $100."}</p>
+      <p class="note">${pnl==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − ask "+money(r.debit)+") × $100. Mid is not used."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
@@ -2961,14 +2962,14 @@ function journal(){
     const pnl = pnlOf(r.debit, r.exitDebit, r.profitLoss);
     return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(pnl||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
-        <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
-        <div class="stat"><span>Sold</span><b>${money(r.exitDebit||0)}</b></div>
+        <div class="stat"><span>Paid (ask)</span><b>${money(r.debit)}</b></div>
+        <div class="stat"><span>Sold (bid)</span><b>${money(r.exitDebit||0)}</b></div>
         <div class="stat"><span>Take profit</span><b>${money(r.takeProfit)}</b></div>
         <div class="stat"><span>Profit/loss</span><b class="${(pnl||0)>=0?"call":"put"}">${pnl==null?"—":money(pnl)}</b></div>
       </div>
-      <p class="note">${pnl==null?"":"Profit/loss is (sold "+money(r.exitDebit||0)+" − paid "+money(r.debit)+") × $100. "}${r.closeReason||"closed"}</p></article>`;
+      <p class="note">${pnl==null?"":"Profit/loss is (bid "+money(r.exitDebit||0)+" − ask "+money(r.debit)+") × $100. Mid is not used. "}${r.closeReason||"closed"}</p></article>`;
   }).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. Profit/loss is the bid you can sell at, minus what you paid, times $100 for one contract.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">You pay the ask. You sell at the bid. Profit/loss is that bid minus that ask, times $100. Mid is not used.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
