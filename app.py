@@ -17,7 +17,7 @@ from http.cookiejar import CookieJar
 from pathlib import Path
 from zoneinfo import ZoneInfo
 
-from fastapi import FastAPI
+from fastapi import Body, FastAPI
 from fastapi.responses import HTMLResponse, JSONResponse
 
 @asynccontextmanager
@@ -333,16 +333,18 @@ def move_needed(gain, abs_delta, gamma, spot):
     return (-lin + math.sqrt(lin * lin + 4 * quad * gain)) / (2 * quad)
 
 
-def target_inside(debit, abs_delta, gamma, spot, band):
+def target_inside(debit, abs_delta, gamma, spot, band, scale=1.0):
     room = abs_delta * spot * band + 0.5 * gamma * spot * spot * band * band
     if not (room > debit * 0.05):
         return None
-    want = debit * (0.42 if debit < 0.45 else 0.26 if debit < 1.3 else 0.16)
+    sized = debit / max(scale, 1e-6)
+    want = debit * (0.42 if sized < 0.45 else 0.26 if sized < 1.3 else 0.16)
     gain = min(max(want, debit * 0.05), room)
     tp = round((debit + gain) * 100) / 100
     need = move_needed(tp - debit, abs_delta, gamma, spot)
-    while need > band and tp >= debit + 0.02:
-        tp = round((tp - 0.01) * 100) / 100
+    step = max(0.01, round(debit * 0.002, 2))
+    while need > band and tp >= debit + step:
+        tp = round((tp - step) * 100) / 100
         need = move_needed(max(tp - debit, 0), abs_delta, gamma, spot)
     if not (tp > debit) or need > band:
         return None
@@ -672,9 +674,9 @@ def vol_state(live_iv):
     flex = clamp(lift / 0.25, 0, 1) if lift > 0.02 else 0.0
     spike = bool(rv_now and ref_iv and rv_now > ref_iv * 1.5)
     if avg_ready:
-        note = f"Realized is the 5-minute range of the SPY tape, on the same scale as the chain IV. Dashed is the average implied vol of {', '.join(ref_days)}, only at minutes all three were stored. A spike is realized more than 1.5× that average."
+        note = f"Realized is the 5-minute range of the SPX tape, on the same scale as the chain IV. Dashed is the average implied vol of {', '.join(ref_days)}, only at minutes all three were stored. A spike is realized more than 1.5× that average."
     else:
-        note = "Realized is the 5-minute range of stored SPY minute bars. The flat line is the chain's ATM IV at the last read. The day's implied path and the 3-session average are drawn only from minutes this desk has stored. A spike is realized more than 1.5× that implied reference."
+        note = "Realized is the 5-minute range of stored SPX minute bars. The flat line is the chain's ATM IV at the last read. The day's implied path and the 3-session average are drawn only from minutes this desk has stored. A spike is realized more than 1.5× that implied reference."
     return {
         "sessionDate": latest,
         "liveIv": r3(live_iv) if live_iv else None,
@@ -795,6 +797,7 @@ def analyze(tape, weights=None, prior=None):
         "rvSpike": spike_now,
     }
 
+    scale = 10.0 if spot > 2000 else 1.0
     hold_cap = max(8, min(to_close or 30, 60)) if same_day else 60
     if flex > 0:
         hold_cap = min((to_close or 90) if same_day else 90, hold_cap + round(15 * flex))
@@ -819,11 +822,11 @@ def analyze(tape, weights=None, prior=None):
         return bid, ask, half, wide
 
     singles, bench = [], []
-    pool = [c for c in chain if 0.06 <= c["mid"] <= 4 and 0.03 <= abs(c["delta"]) <= 0.62]
+    pool = [c for c in chain if scale * 0.06 <= c["mid"] <= scale * 4 and 0.03 <= abs(c["delta"]) <= 0.62]
     pool.sort(key=lambda c: abs(abs(c["delta"]) - 0.22))
     for c in pool[:40]:
         _, ask, half, wide = quote(c)
-        if wide or ask < 0.08 or ask > 3.4:
+        if wide or ask < 0.08 * scale or ask > 3.4 * scale:
             continue
         align = direction if c["right"] == "call" else -direction
         flow_align = (flow["optImpulse"] if c["right"] == "call" else -flow["optImpulse"]) if flow["ready"] else 0
@@ -835,7 +838,7 @@ def analyze(tape, weights=None, prior=None):
         picked = None
         for duration in horizons:
             band = band_for(duration)
-            sized = target_inside(ask, abs(c["delta"]), c["gamma"], spot, band)
+            sized = target_inside(ask, abs(c["delta"]), c["gamma"], spot, band, scale)
             if not sized:
                 continue
             tp, need = sized
@@ -858,6 +861,10 @@ def analyze(tape, weights=None, prior=None):
             + max(align, 0) * weights["direction"]
             + max(flow_align, 0) * weights.get("flow", 12)
             + max(features["ivRvGap"], 0) * weights["ivRv"]
+            + _discovered_score(weights, {
+                "range30": range30, "atmIv": atm_iv, "skew": features["ivSkew"],
+                "pcVolume": features["pcVolume"], "moneyness": abs(c["strike"] - spot) / spot,
+            })
         )
         thesis = (
             f"residual {c['residual'] * 100:.1f} vol pts vs the fit · "
@@ -904,8 +911,8 @@ def analyze(tape, weights=None, prior=None):
         (singles if picked["ev"] >= hurdle else bench).append(idea)
 
     combos = []
-    cands_c = sorted([c for c in calls if 0.1 <= c["mid"] <= 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
-    cands_p = sorted([c for c in puts if 0.1 <= c["mid"] <= 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
+    cands_c = sorted([c for c in calls if scale * 0.1 <= c["mid"] <= scale * 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
+    cands_p = sorted([c for c in puts if scale * 0.1 <= c["mid"] <= scale * 2.4 and 0.12 <= abs(c["delta"]) <= 0.45], key=lambda c: abs(c["strike"] - spot))[:6]
     for call in cands_c:
         for put in cands_p:
             if abs(call["strike"] - put["strike"]) > spot * 0.03:
@@ -920,12 +927,12 @@ def analyze(tape, weights=None, prior=None):
                     if wide_c or wide_p:
                         continue
                     debit = cq * ask_c + pq * ask_p
-                    if debit < 0.3 or debit > 4.5:
+                    if debit < 0.3 * scale or debit > 4.5 * scale:
                         continue
                     duration = min(20, hold_cap)
                     band = band_for(duration)
                     gamma = cq * call["gamma"] + pq * put["gamma"]
-                    sized = target_inside(debit, abs(net_delta), gamma, spot, band)
+                    sized = target_inside(debit, abs(net_delta), gamma, spot, band, scale)
                     if not sized:
                         continue
                     tp, need = sized
@@ -955,7 +962,7 @@ def analyze(tape, weights=None, prior=None):
                         "durationMin": duration,
                         "requiredMove": need,
                         "band": band,
-                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8,
+                        "score": ev * weights["expectedReturn"] - residual * weights["residual"] + max(features["ivRvGap"], 0) * weights["ivRv"] * 1.4 + max(flow["callRich"], 0) * weights.get("flow", 12) * 0.35 + max(flow["putRich"], 0) * weights.get("flow", 12) * 0.35 - abs(net_delta) * 8 + _discovered_score(weights, {"range30": range30, "atmIv": atm_iv, "skew": features["ivSkew"], "pcVolume": features["pcVolume"], "moneyness": abs(call["strike"] - spot) / spot, "netDelta": net_delta}),
                         "netDelta": r3(net_delta),
                         "residual": residual,
                         "thesis": (
@@ -1399,6 +1406,245 @@ def _start_iv_recorder():
     threading.Thread(target=_iv_recorder, daemon=True, name="iv-minutes").start()
 
 
+_BOOK = Path(__file__).resolve().parent / "data" / "book.json"
+_DISCOVERED_KEYS = ("range30", "atmIv", "skew", "pcVolume", "moneyness")
+
+
+def _discovered_score(weights, values):
+    found = weights.get("discovered") if isinstance(weights.get("discovered"), dict) else {}
+    total = 0.0
+    for key, coef in found.items():
+        try:
+            total += float(coef) * float(values.get(key) or 0)
+        except (TypeError, ValueError):
+            continue
+    return total
+
+
+def _empty_book():
+    return {"rows": [], "weights": {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}, "discovered": {}, "notes": []}
+
+
+def load_book():
+    try:
+        data = json.loads(_BOOK.read_text())
+    except (OSError, json.JSONDecodeError):
+        data = {}
+    if not isinstance(data, dict):
+        data = {}
+    rows = data.get("rows") if isinstance(data.get("rows"), list) else []
+    notes = data.get("notes") if isinstance(data.get("notes"), list) else []
+    weights = {k: float(v) for k, v in DEFAULT_WEIGHTS.items()}
+    raw = data.get("weights") if isinstance(data.get("weights"), dict) else {}
+    for key in weights:
+        try:
+            weights[key] = float(raw.get(key, weights[key]))
+        except (TypeError, ValueError):
+            pass
+    discovered = {}
+    raw_d = data.get("discovered") if isinstance(data.get("discovered"), dict) else {}
+    for key in _DISCOVERED_KEYS:
+        try:
+            discovered[key] = float(raw_d.get(key) or 0)
+        except (TypeError, ValueError):
+            discovered[key] = 0.0
+    return {"rows": rows[:400], "weights": weights, "discovered": discovered, "notes": notes[:40]}
+
+
+def save_book(book):
+    _BOOK.parent.mkdir(parents=True, exist_ok=True)
+    tmp = _BOOK.with_suffix(".tmp")
+    tmp.write_text(json.dumps(book))
+    tmp.replace(_BOOK)
+
+
+def _exit_bid(contracts, right, strike):
+    for contract in contracts:
+        if contract.get("right") != right:
+            continue
+        if abs(float(contract.get("strike") or 0) - float(strike)) > 0.6:
+            continue
+        if not contract.get("quoted"):
+            continue
+        bid = float(contract.get("bid") or 0)
+        if bid > 0:
+            return bid
+    return None
+
+
+def _lock_row(row, exit_debit, reason):
+    if row.get("status") == "closed":
+        return False
+    debit = float(row.get("debit") or 0)
+    exit_debit = round(float(exit_debit), 2)
+    row["status"] = "closed"
+    row["exitDebit"] = exit_debit
+    row["realizedReturn"] = round((exit_debit - debit) / debit, 3) if debit else 0.0
+    row["closedTs"] = datetime.now(timezone.utc).isoformat()
+    row["closeReason"] = reason
+    return True
+
+
+def mark_open(book, tape, session_open):
+    now = datetime.now(timezone.utc)
+    contracts = tape.get("contracts") or []
+    changed = False
+    for row in book["rows"]:
+        if row.get("status") == "closed":
+            continue
+        total = 0.0
+        priced = True
+        for leg in row.get("legs") or []:
+            px = _exit_bid(contracts, leg.get("right"), leg.get("strike"))
+            if px is None:
+                priced = False
+                break
+            total += px * float(leg.get("qty") or 1)
+        if not priced:
+            row["markNote"] = "No bid for this strike on the latest chain."
+            changed = True
+            continue
+        mark = round(total, 2)
+        row["liveMark"] = mark
+        opened = datetime.fromisoformat(row["ts"])
+        if opened.tzinfo is None:
+            opened = opened.replace(tzinfo=timezone.utc)
+        elapsed = (now - opened).total_seconds() / 60.0
+        hit = mark + 1e-9 >= float(row.get("takeProfit") or 0)
+        due = elapsed >= float(row.get("durationMin") or 0)
+        if session_open and (hit or due):
+            _lock_row(row, mark, "target" if hit else "time")
+            row["markNote"] = ""
+        elif due:
+            row["markNote"] = "Hold is over. It locks on the next cash-session bid, or lock the exit yourself."
+        else:
+            row["markNote"] = ""
+        changed = True
+    if changed:
+        save_book(book)
+    return book
+
+
+def record_ideas(book, ideas, tape):
+    now = datetime.now(timezone.utc)
+    wrote = False
+    for idea in ideas:
+        label = idea.get("label")
+        if not label:
+            continue
+        duplicate = False
+        for row in book["rows"]:
+            if row.get("label") != label:
+                continue
+            ts = datetime.fromisoformat(row["ts"])
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if (now - ts).total_seconds() < 20 * 60:
+                duplicate = True
+                break
+        if duplicate:
+            continue
+        book["rows"].insert(0, {
+            "id": f"{idea.get('id')}-{int(now.timestamp() * 1000)}",
+            "ts": now.isoformat(),
+            "label": label,
+            "kind": idea.get("kind"),
+            "debit": idea.get("debit"),
+            "takeProfit": idea.get("takeProfit"),
+            "durationMin": idea.get("durationMin"),
+            "expectedReturn": idea.get("expectedReturn"),
+            "snap": dict(idea.get("snap") or {}),
+            "legs": [{"right": leg.get("right"), "strike": leg.get("strike"), "qty": leg.get("qty") or 1} for leg in (idea.get("legs") or [])],
+            "expiration": tape.get("expiration"),
+            "spot": tape.get("spot"),
+            "status": "open",
+            "exitDebit": None,
+            "realizedReturn": None,
+            "closedTs": None,
+            "closeReason": None,
+            "liveMark": None,
+            "markNote": "",
+        })
+        wrote = True
+    book["rows"] = book["rows"][:400]
+    if wrote:
+        save_book(book)
+    return wrote
+
+
+def _pearson(xs, ys):
+    if len(xs) < 5 or len(xs) != len(ys):
+        return None
+    mx = sum(xs) / len(xs)
+    my = sum(ys) / len(ys)
+    num = dx = dy = 0.0
+    for x, y in zip(xs, ys):
+        a, b = x - mx, y - my
+        num += a * b
+        dx += a * a
+        dy += b * b
+    den = math.sqrt(dx * dy)
+    return num / den if den else 0.0
+
+
+def refit_book(book):
+    closed = [row for row in book["rows"] if row.get("status") == "closed" and row.get("realizedReturn") is not None]
+    frozen = [(row.get("id"), row.get("realizedReturn"), row.get("exitDebit")) for row in closed]
+    if len(closed) < 5:
+        book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": f"Need 5 closed marks. Have {len(closed)}. Nothing was refit."})
+        book["notes"] = book["notes"][:40]
+        save_book(book)
+        return book
+    win = [row for row in closed if row["realizedReturn"] > 0.08]
+    lose = [row for row in closed if row["realizedReturn"] < -0.08]
+
+    def mean_snap(rows, key):
+        if not rows:
+            return 0.0
+        return sum(float((row.get("snap") or {}).get(key) or 0) for row in rows) / len(rows)
+
+    nxt = dict(book["weights"])
+    for key, feature, up in (
+        ("residual", "residual", False),
+        ("ivRv", "ivRvGap", True),
+        ("direction", "directionAlign", True),
+        ("flow", "flowAlign", True),
+        ("gammaPerDollar", "gammaPerDollar", True),
+        ("expectedReturn", "expectedReturn", True),
+    ):
+        if not win or not lose:
+            continue
+        edge = mean_snap(win, feature) - mean_snap(lose, feature)
+        direction = edge if up else -edge
+        if not math.isfinite(direction) or abs(direction) < 1e-6:
+            continue
+        nxt[key] = max(2.0, min(80.0, nxt[key] * (1.06 if direction > 0 else 0.94)))
+    nxt["minExpectedReturn"] = min(0.16, nxt["minExpectedReturn"] + 0.008) if len(win) < len(lose) else max(0.03, nxt["minExpectedReturn"] - 0.004)
+    found = dict(book.get("discovered") or {})
+    ys = [float(row["realizedReturn"]) for row in closed]
+    notes = []
+    if len(closed) >= 8:
+        for key in _DISCOVERED_KEYS:
+            rho = _pearson([float((row.get("snap") or {}).get(key) or 0) for row in closed], ys)
+            if rho is None or abs(rho) < 0.35:
+                found[key] = 0.0
+                continue
+            found[key] = round(max(-8.0, min(8.0, rho * 6)), 3)
+            notes.append(f"{key} correlation {rho:.2f} is now in the score")
+    book["weights"] = nxt
+    book["discovered"] = found
+    text = f"Refit on {len(closed)} locked marks ({len(win)} winners / {len(lose)} losers). Prior marks were not rewritten."
+    if notes:
+        text += " " + " ".join(notes)
+    book["notes"].insert(0, {"ts": datetime.now(timezone.utc).isoformat(), "text": text})
+    book["notes"] = book["notes"][:40]
+    for row, (rid, ret, exit_debit) in zip(closed, frozen):
+        if row.get("id") != rid or row.get("realizedReturn") != ret or row.get("exitDebit") != exit_debit:
+            raise RuntimeError("refit changed a locked result")
+    save_book(book)
+    return book
+
+
 def scan_payload():
     with _LOCK:
         now = time.time()
@@ -1413,7 +1659,10 @@ def scan_payload():
             _COOL["until"] = time.time() + (600 if "429" in str(exc) else 120)
             return _fallback("Next live read is paused so the limit can clear.")
         prior = _PRIOR if _PRIOR.get("quotes") else None
-        payload = analyze(tape, prior=prior)
+        book = load_book()
+        weights = dict(book["weights"])
+        weights["discovered"] = book.get("discovered") or {}
+        payload = analyze(tape, weights=weights, prior=prior)
         quotes = payload.pop("quotes")
         if not payload["flow"].get("holdPrior"):
             _PRIOR["spot"] = tape["spot"]
@@ -1424,13 +1673,17 @@ def scan_payload():
         payload["source"] = tape.get("source", "cboe-delayed")
         payload["contractCount"] = len(tape["contracts"])
         payload["live"] = payload["source"] == "cboe-delayed"
-        if payload["live"] and payload["features"].get("marketOpen"):
-            payload["notice"] = ""
-            record_iv_minute(tape)
-        elif payload["live"]:
-            payload["notice"] = "Cash session is closed. This is the delayed CBOE SPX chain and yesterday's real minute bars, read just now."
+        if payload["live"]:
+            mark_open(book, tape, bool(payload["features"].get("marketOpen")))
+            if payload["features"].get("marketOpen"):
+                record_ideas(book, list(payload["ideas"]) + list(payload["combos"]), tape)
+                record_iv_minute(tape)
+                payload["notice"] = ""
+            else:
+                payload["notice"] = "Cash session is closed. Chain is the delayed CBOE read. Open recommendations are not written until the session is open. A locked result is not rewritten."
         else:
-            payload["notice"] = "CBOE did not return a chain. Showing the stored chain."
+            payload["notice"] = "CBOE did not return a chain. Showing the stored chain. The book was not changed."
+        payload["book"] = load_book()
         _remember(payload)
         _COOL["until"] = 0.0
         return payload
@@ -1441,12 +1694,43 @@ def health():
     return {"status": "ok", "service": "spy-front-expiry-desk"}
 
 
+@app.get("/api/book")
+def api_book():
+    return load_book()
+
+
+@app.post("/api/book/close")
+def api_close(body: dict = Body(...)):
+    try:
+        exit_debit = float(body.get("exitDebit"))
+    except (TypeError, ValueError):
+        return load_book()
+    if exit_debit < 0:
+        return load_book()
+    book = load_book()
+    for row in book["rows"]:
+        if row.get("id") == body.get("id") and row.get("status") != "closed":
+            before = row.get("realizedReturn")
+            _lock_row(row, exit_debit, "manual")
+            if before is not None and row.get("status") == "closed" and row.get("realizedReturn") != before:
+                row["realizedReturn"] = before
+            save_book(book)
+            break
+    return load_book()
+
+
+@app.post("/api/book/refit")
+def api_refit():
+    return refit_book(load_book())
+
+
 @app.get("/api/scan")
 def api_scan():
     try:
         payload = scan_payload()
         if isinstance(payload, dict) and "error" not in payload:
             payload["ivTape"] = iv_session_plot()
+            payload["book"] = load_book()
             payload.pop("ivDecay", None)
         return payload
     except Exception as exc:  # noqa: BLE001 — surface the fetch failure to the desk
@@ -1466,7 +1750,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>SPY front-expiry desk</title>
+<title>SPX front-expiry desk</title>
 <link rel="preconnect" href="https://fonts.googleapis.com" />
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet" />
 <style>
@@ -1535,7 +1819,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="between">
     <div>
       <p class="kicker">RAIL</p>
-      <h1>SPY front-expiry desk</h1>
+      <h1>SPX front-expiry desk</h1>
       <p class="lede">Positive expectancy options scanner, self-learning optimisation with no re-print.</p>
     </div>
     <div class="row">
@@ -1556,7 +1840,7 @@ const TABS = [["trades","Trades"],["chain","Chain"],["journal","Journal"],["lear
 const KEY = "rail-book-v1";
 const WEIGHTS0 = {gammaPerDollar:18, residual:14, expectedReturn:42, direction:10, ivRv:12, flow:12, minExpectedReturn:0.04};
 let tab = "trades", scan = null, soundOn = true, busy = false, seen = new Set(), armed = false, flowHot = false;
-let book = loadBook();
+let book = { rows: [], weights: {...WEIGHTS0}, discovered: {}, notes: [] };
 const $ = (id) => document.getElementById(id);
 
 function loadBook(){
@@ -1616,7 +1900,7 @@ async function run(){
     else if (hot && !flowHot && data.features.marketOpen && soundOn && armed) chime();
     flowHot = hot;
     seen = new Set(ids);
-    if (data.features.marketOpen) ingest([...data.ideas, ...data.combos]);
+    if (data.book && Array.isArray(data.book.rows)) book = data.book;
     scan = data;
   } catch (err) {
     scan = scan || null;
@@ -1724,8 +2008,8 @@ function logicList(){
   return `${volChart(v)}<article class="card" style="margin-top:14px"><h2>What the scanner uses</h2>
     <p class="note">Chain ATM ${live} · 5m realized ${rv} · 3-session implied average ${avg} · hurdle ${pct(scan.hurdle,1)} · forecast ${pct(f.forecastVol,1)}${v.spike?" · realized spike is in the path":""}${v.flex>0?" · higher IV has opened the band":""}</p>
     <ul class="muted" style="font-size:14px;padding-left:18px;display:grid;gap:8px">
-      <li>SPY front expiry only. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
-      <li>A single needs a mid from 0.06 to 4 and a delta from 0.03 to 0.62. A combo needs each leg from 0.10 to 2.40, delta 0.12 to 0.45, one or two contracts a side, and net delta inside 0.12.</li>
+      <li>SPX front expiry from the delayed CBOE chain. Long calls, long puts, or long straddles and strangles. No credit, no spreads.</li>
+      <li>Dollar limits scale with the index. On SPX a single is about $0.60 to $40, a combo leg about $1 to $24, and the combo debit about $3 to $45. Delta gates are unchanged.</li>
       <li>You pay the ask. The exit is haircut by half the spread. A spread wider than 40% of the mid is dropped.</li>
       <li>The chain is fit with an SVI surface. Residual is that contract's IV minus the fit. A rich mark is penalised.</li>
       <li>Forecast vol is the ATM IV. If the last 30 minutes' range, annualized, is wider than that IV, the forecast blends toward the tape. If the last 5 minutes realized more than 1.5× the implied reference, the forecast is lifted to that spike.</li>
@@ -1735,10 +2019,10 @@ function logicList(){
       <li>Direction uses the 5, 15 and 30 minute returns, plus option premium the spot move does not explain. Calls paid up ahead of the tape lean long calls. Puts paid up lean long puts.</li>
       <li>Order flow is up-volume versus down-volume on the 1-minute bars, and whether the last option trade sits on the bid or the ask. It is not an exchange aggressor print. It nudges direction. It is not a trade by itself.</li>
       <li>The session tape carries a volume profile. The heaviest price is the POC.</li>
-      <li>Realized vol on the chart is the 5-minute high-low range of stored SPY minute bars, scaled the same way as the 30-minute forecast. Red segments are where that realized vol is more than 1.5× the implied reference.</li>
-      <li>Implied vol on the chart is the chain's own ATM call and put IV, stored once a minute while the session is open. The 3-session average is those stored minutes only.</li>
+      <li>Realized vol on the chart is the 5-minute high-low range of stored SPX minute bars. A dot is where that range is more than 1.5× the implied reference. There is no second implied path until this desk has stored the chain's own IV each minute.</li>
+      <li>Implied vol is stored from the chain once a minute while the cash session is open. The 3-session average is those stored minutes only. It is not filled in.</li>
       <li>On a same-day expiry the hold is capped by the time left, between 8 and 60 minutes, and can run longer only while the IV flex is on.</li>
-      <li>A recommendation is written once, during the cash session. Closing it stores the exit debit you type. Later learning can nudge the weights. It does not rewrite a locked result.</li>
+      <li>A name that clears the hurdle is written to the server book once, during the cash session. The next chain's bid updates the open mark. It locks when the target prints or the hold ends, and only during the cash session. A locked return is never rewritten. Refit changes the weights and any discovered coefficient the next scan uses.</li>
     </ul>
     <p class="note">Surface RMSE ${Number(f.sviError||0).toFixed(4)} · skew ${pct(f.ivSkew||0,1)} · call/put volume ${Number(f.pcVolume||0).toFixed(2)} · forecast ${pct(f.forecastVol||0,1)}</p>
   </article>`;
@@ -1820,7 +2104,7 @@ function tapeChart(closes, volumes){
 
 function volChart(d){
   if (!d || !Array.isArray(d.rv) || d.rv.length < 2) {
-    return `<div class="card" style="margin-top:14px"><h2>5-minute SPY range vs last chain IV</h2><p class="muted">${(d && d.note) || "No minute bars stored yet."}</p></div>`;
+    return `<div class="card" style="margin-top:14px"><h2>5-minute SPX range vs last chain IV</h2><p class="muted">${(d && d.note) || "No minute bars stored yet."}</p></div>`;
   }
   const ys = d.rv.map(p => p.rv).concat((d.implied||[]).map(p => p.atmIv)).concat((d.impliedAvg||[]).map(p => p.atmIv));
   if (typeof d.liveIv === "number") ys.push(d.liveIv);
@@ -1854,7 +2138,7 @@ function volChart(d){
   const rvNow = typeof d.rvNow === "number" ? (d.rvNow*100).toFixed(1)+"%" : "—";
   const live = typeof d.liveIv === "number" ? (d.liveIv*100).toFixed(1)+"%" : "—";
   const avg = d.avgReady && typeof d.avgImplied === "number" ? (d.avgImplied*100).toFixed(1)+"%" : "not stored";
-  return `<div class="card" style="margin-top:14px"><h2>5-minute SPY range vs last chain IV</h2>
+  return `<div class="card" style="margin-top:14px"><h2>5-minute SPX range vs last chain IV</h2>
     <p class="note">${d.sessionDate || ""} · range now ${rvNow} · flat line ${live} · 3-session implied path ${avg}</p>
     <svg viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${grid}${flat}
       <path d="${line(d.impliedAvg||[], "atmIv", 8)}" fill="none" stroke="var(--muted)" stroke-width="1.4" stroke-dasharray="4 3"/>
@@ -1862,7 +2146,7 @@ function volChart(d){
       <path d="${line(d.rv, "rv", 8)}" fill="none" stroke="var(--accent)" stroke-width="1.6"/>
       ${dots}
     </svg>
-    <p class="note">One moving line only: how wide SPY was over the prior five minutes. The flat line is a single IV, the chain at the last read. A dot marks where a spike starts. There is no second vol path until implied minutes are stored.</p></div>`;
+    <p class="note">One moving line only: how wide SPX was over the prior five minutes. The flat line is a single IV, the chain at the last read. A dot marks where a spike starts. There is no second vol path until implied minutes are stored.</p></div>`;
 }
 
 function svgLine(series, color){
@@ -1910,9 +2194,10 @@ function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
   const openHtml = open.length ? open.map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="note">${money(r.debit)} → plan ${money(r.takeProfit)} · ${r.durationMin}m</p></div>
-    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing journaled yet. Names are recorded only during the cash session.</p>`;
+    <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
+    <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Exit debit</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock result</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A name is written only when the cash session is open and it clears the hurdle.</p>`;
   const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">In ${money(r.debit)} · out ${money(r.exitDebit||0)} · held plan ${r.durationMin}m</p></article>`).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">A recommendation is written once, while the session is open. Closing it stores the exit debit you type. Later learning does not change that number.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">The book is on the server. A recommendation is written once, while the session is open. The bid on the next chain updates the mark. Locking stores the exit. Later learning does not change that number.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
@@ -1926,41 +2211,21 @@ function pearson(xs, ys){
   return den ? num/den : 0;
 }
 function refit(){
-  const closed = book.rows.filter(r => r.status==="closed" && r.realizedReturn!=null);
-  if (closed.length < 5) { book.notes.unshift({ts:new Date().toISOString(), text:`Need 5 closed marks. Have ${closed.length}.`}); save(); paint(); return; }
-  const win = closed.filter(r => r.realizedReturn > 0.08);
-  const lose = closed.filter(r => r.realizedReturn < -0.08);
-  const next = {...book.weights};
-  const nudge = (key, feature, upWhenWin) => {
-    if (key === "minExpectedReturn") return;
-    const edge = mean(win.map(r => r.snap[feature]||0)) - mean(lose.map(r => r.snap[feature]||0));
-    const dir = upWhenWin ? edge : -edge;
-    if (!isFinite(dir) || Math.abs(dir) < 1e-6) return;
-    next[key] = Math.max(2, Math.min(80, next[key] * (dir>0 ? 1.06 : 0.94)));
-  };
-  nudge("residual","residual", false);
-  nudge("ivRv","ivRvGap", true);
-  nudge("direction","directionAlign", true);
-  nudge("flow","flowAlign", true);
-  nudge("gammaPerDollar","gammaPerDollar", true);
-  nudge("expectedReturn","expectedReturn", true);
-  next.minExpectedReturn = win.length < lose.length
-    ? Math.min(0.16, next.minExpectedReturn + 0.008)
-    : Math.max(0.03, next.minExpectedReturn - 0.004);
-  book.weights = next;
-  book.notes.unshift({ts:new Date().toISOString(), text:`Refit on ${closed.length} locked marks (${win.length} winners / ${lose.length} losers). Prior marks were not rewritten.`});
-  book.notes = book.notes.slice(0, 40);
-  save(); paint();
+  fetch("/api/book/refit", { method: "POST" }).then(r => r.json()).then(data => {
+    if (data && Array.isArray(data.rows)) book = data;
+    paint();
+  }).catch(() => { $("note").textContent = "Refit did not reach the server."; });
 }
 
 function learning(){
   const closed = book.rows.filter(r => r.status==="closed");
   const keys = ["residual","ivRvGap","directionAlign","flowAlign","gammaPerDollar","range30","atmIv","skew","pcVolume","moneyness"];
   const corr = keys.map(key => ({key, rho: pearson(closed.map(r => (r.snap||{})[key]||0), closed.map(r => r.realizedReturn||0)), n: closed.length}));
-  const weights = Object.entries(book.weights).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
+  const weights = Object.entries(book.weights||{}).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
+  const found = Object.entries(book.discovered||{}).filter(([,v]) => Math.abs(Number(v)) > 0).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const rows = corr.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.n<5?"need 5 closes":r.rho.toFixed(2)}</span></div>`).join("");
   const notes = (book.notes||[]).slice(0,8).map(n => `<p class="note">${n.text}</p>`).join("");
-  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit nudges these from the gap between winners and losers. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div><button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
+  return `<h2 class="page">Learn</h2><div class="layout split"><div class="card"><h2>Weights</h2><p class="muted">Refit writes these to the server. The next scan uses them. It never rewrites a locked result.</p><div style="display:grid;gap:8px;margin-top:10px;font-family:IBM Plex Mono,monospace;font-size:14px">${weights}</div>${found?`<h2 style="margin-top:14px">Discovered</h2><div style="display:grid;gap:8px;font-family:IBM Plex Mono,monospace;font-size:14px">${found}</div>`:""}<button class="solid" id="refit" style="margin-top:14px">Refit from closed book</button></div>
     <div class="card"><h2>What the book actually paid</h2><p class="muted">Pearson of the snapshot frozen at entry versus the locked return. A strong reading is a pathway. It is not used to edit old P&L.</p><div style="display:grid;gap:8px;margin-top:10px">${rows}</div>${notes}</div></div>`;
 }
 
@@ -1993,25 +2258,27 @@ function bind(){
     paint();
     window.scrollTo(0, $("tabs").offsetTop);
   });
-  document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = (e) => {
+  document.querySelectorAll("form[data-id]").forEach(form => form.onsubmit = async (e) => {
     e.preventDefault();
     const n = Number(form.querySelector("input").value);
     if (!isFinite(n) || n < 0) return;
-    book.rows = book.rows.map(row => {
-      if (row.id !== form.dataset.id || row.status === "closed") return row;
-      const realized = row.debit > 0 ? (n - row.debit) / row.debit : 0;
-      return {...row, status:"closed", exitDebit: Math.round(n*100)/100, realizedReturn: Math.round(realized*1000)/1000, closedTs: new Date().toISOString()};
-    });
-    save(); paint();
+    const res = await fetch("/api/book/close", {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify({id: form.dataset.id, exitDebit: n})});
+    if (res.ok) book = await res.json();
+    paint();
   });
   const refitBtn = $("refit");
-  if (refitBtn) refitBtn.onclick = refit;
+  if (refitBtn) refitBtn.onclick = async () => {
+    const res = await fetch("/api/book/refit", {method:"POST"});
+    if (res.ok) book = await res.json();
+    paint();
+  };
 }
 
 $("sound").onclick = () => { soundOn = !soundOn; paint(); };
 $("scan").onclick = () => run();
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
 setInterval(() => { if (scan && scan.features && scan.features.marketOpen) run(); }, 60000);
+fetch("/api/book").then(r => r.ok ? r.json() : null).then(data => { if (data && Array.isArray(data.rows)) { book = data; if (!busy) paint(); } }).catch(() => {});
 run();
 </script>
 </body>
