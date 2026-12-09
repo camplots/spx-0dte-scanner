@@ -3270,7 +3270,7 @@ function pathChart(row){
 
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
-  const closed = book.rows.filter(r => r.status==="closed");
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled");
   const pnl = r => pnlOf(r.debit, r.status==="closed" ? r.exitDebit : r.liveMark, r.profitLoss);
   const closedPnl = closed.map(pnl).filter(n => n!=null);
   const total = closedPnl.reduce((s,n)=>s+n, 0);
@@ -3333,7 +3333,7 @@ function refit(){
 }
 
 function learning(){
-  const closed = book.rows.filter(r => r.status==="closed");
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled");
   const weights = Object.entries(book.weights||{}).map(([k,v]) => `<div class="between"><span class="muted">${k}</span><b>${Number(v).toFixed(3)}</b></div>`).join("");
   const search = (book.search || []).slice().sort((a,b) => Number(b.kept) - Number(a.kept) || Math.abs(b.rho||0) - Math.abs(a.rho||0));
   const rows = search.length ? search.map(r => `<div class="between"><span>${r.key}</span><span class="note">${r.rho==null?"—":Number(r.rho).toFixed(2)} · ${r.kept?"kept":"dropped"}</span></div>`).join("") : `<p class="empty">No search yet. It runs after 5 locked results. New trades store the wider snap.</p>`;
@@ -3343,7 +3343,7 @@ function learning(){
 }
 
 function report(){
-  const closed = book.rows.filter(r => r.status==="closed" && r.realizedReturn!=null && r.closedTs);
+  const closed = book.rows.filter(r => r.status==="closed" && r.closeReason!=="unfilled" && r.realizedReturn!=null && r.closedTs);
   const by = new Map();
   closed.forEach(r => {
     const date = r.closedTs.slice(0,10);
