@@ -1700,17 +1700,17 @@ def mark_open(book, tape, session_open):
             opened = opened.replace(tzinfo=timezone.utc)
         elapsed = (now - opened).total_seconds() / 60.0
         tp = row.get("takeProfit")
+        quote_id = str(tape.get("quoteTime") or tape.get("asOf") or "")
+        if not row.get("entryQuote"):
+            row["entryQuote"] = quote_id
+        same_chain = quote_id == str(row.get("entryQuote") or "")
         if row.get("entryBid") is None:
             row["entryBid"] = mark
-            row["targetArmed"] = tp is not None and mark + 1e-9 < float(tp)
-            row["markNote"] = (
-                "Open. This bid is the purchase quote, not a sale."
-                if row["targetArmed"]
-                else "Open. The bid was already at the sell target when you bought, so it was not booked as a fill."
-            )
+        if same_chain:
+            row["markNote"] = ""
             changed = True
             continue
-        hit = bool(row.get("targetArmed")) and tp is not None and mark + 1e-9 >= float(tp)
+        hit = tp is not None and mark + 1e-9 >= float(tp)
         due = elapsed >= float(row.get("durationMin") or 0)
         track = session_open or bool(row.get("manual"))
         if track and hit:
@@ -1719,10 +1719,8 @@ def mark_open(book, tape, session_open):
         elif track and due:
             _lock_row(row, mark, "time")
             row["markNote"] = ""
-        elif not row.get("targetArmed"):
-            row["markNote"] = "Open. The bid was already at the sell target when you bought, so it is not booked as a fill."
         elif due:
-            row["markNote"] = "Hold is over. It locks on the next cash-session bid, or lock the sale yourself."
+            row["markNote"] = "Hold is over. It locks on the next chain read, or lock the sale yourself."
         else:
             row["markNote"] = ""
         changed = True
@@ -1771,6 +1769,7 @@ def record_ideas(book, ideas, tape):
             "liveMark": None,
             "markNote": "",
             "manual": bool(idea.get("manual")),
+            "entryQuote": str(tape.get("quoteTime") or tape.get("asOf") or ""),
         })
         wrote = True
     book["rows"] = book["rows"][:400]
@@ -1947,7 +1946,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-5"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-6"}
 
 
 @app.get("/api/book")
@@ -1993,7 +1992,11 @@ def api_take(body: dict = Body(...)):
     taken = dict(idea)
     taken["manual"] = True
     features = payload.get("features") or {}
-    record_ideas(book, [taken], {"expiration": features.get("expiration"), "spot": features.get("spot")})
+    record_ideas(book, [taken], {
+        "expiration": features.get("expiration"),
+        "spot": features.get("spot"),
+        "quoteTime": features.get("asOf") or "",
+    })
     book = load_book()
     book.pop("error", None)
     return book
@@ -2206,7 +2209,7 @@ function paint(){
   $("pressure").innerHTML = board ? pressure() + ofiCard() : "";
   if (board && f) {
     const when = new Date(f.asOf).toLocaleTimeString();
-    const base = "Chain as of " + when + (f.marketOpen ? "" : " · Cash session is shut — delayed CBOE chain (last available print).");
+    const base = "Chain as of " + when + ". The next read replaces these prices.";
     $("note").textContent = scan.notice ? scan.notice : base;
   } else {
     $("note").textContent = "";
@@ -2267,7 +2270,7 @@ function card(idea, muted){
       <div class="between"><h3>${idea.label}</h3><p style="font-family:IBM Plex Mono,monospace">${money(idea.debit)} → <span class="${muted?"muted":"call"}">${money(idea.takeProfit)}</span></p></div>
       <p class="note">Exp ${pct(idea.expectedReturn,1)} · hit ${pct(idea.estProb,0)} · ${idea.durationMin} min · net Δ ${idea.netDelta.toFixed(2)} · needs ${pct(idea.requiredMove)} inside ${pct(idea.band)}</p>
       <p class="muted" style="font-size:14px">${idea.thesis}</p>
-      <p class="note">Bid ${money(idea.sellBid)} is under the sell target ${money(idea.takeProfit)}. $ per contract if that target hits ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
+      <p class="note">This chain: pay ${money(idea.debit)} · bid ${money(idea.sellBid)} · sell target ${money(idea.takeProfit)}. $ per contract if the later chain reaches it ${money((idea.takeProfit-idea.debit)*100)} · if marked at zero ${money(-idea.debit*100)}</p>
       <button class="solid take" data-take="${idea.id}" type="button" style="margin-top:10px">Take it</button>
     </div></article>`;
 }
@@ -2334,7 +2337,7 @@ function trades(){
     ${ideas.map(i => card(i,false)).join("")}
     ${combos.length ? `<h2 style="color:var(--accent)">Delta-neutral long combos</h2>` : ""}
     ${combos.map(i => card(i,false)).join("")}
-    ${watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">Still a live buy: the bid is under the sell target. Take it to record the purchase. It is not a trade if the bid is already there, and those are not listed.</p>` : ""}
+    ${watch.length ? `<h2 class="muted">Under the hurdle</h2><p class="muted" style="font-size:14px">From this chain read. Take it records the purchase. The next chain read updates the bid against the sell target.</p>` : ""}
     ${watch.map(i => card(i,true)).join("")}
   </div></div>${logicList()}`;
 }
@@ -2577,7 +2580,7 @@ function bind(){
 $("sound").onclick = () => { soundOn = !soundOn; paint(); };
 $("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
-setInterval(() => { if (scan && scan.features && scan.features.marketOpen) run(false); }, 60000);
+setInterval(() => { if (!busy) run(false); }, 60000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(data => { if (data && Array.isArray(data.rows)) { book = data; if (!busy) paint(); } }).catch(() => {});
 run(true);
 </script>
