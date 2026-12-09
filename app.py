@@ -1580,8 +1580,7 @@ def _iv_recorder():
     while True:
         time.sleep(60)
         try:
-            if _session_open():
-                scan_payload()
+            scan_payload(force=True)
         except Exception:
             pass
 
@@ -1700,20 +1699,12 @@ def mark_open(book, tape, session_open):
             opened = opened.replace(tzinfo=timezone.utc)
         elapsed = (now - opened).total_seconds() / 60.0
         tp = row.get("takeProfit")
-        quote_id = str(tape.get("quoteTime") or tape.get("asOf") or "")
-        if not row.get("entryQuote"):
-            row["entryQuote"] = quote_id
-        same_chain = quote_id == str(row.get("entryQuote") or "")
         if row.get("entryBid") is None:
             row["entryBid"] = mark
-        if same_chain:
-            row["markNote"] = ""
-            changed = True
-            continue
         hit = tp is not None and mark + 1e-9 >= float(tp)
         due = elapsed >= float(row.get("durationMin") or 0)
         track = session_open or bool(row.get("manual"))
-        if track and hit:
+        if hit:
             _lock_row(row, mark, "target")
             row["markNote"] = ""
         elif track and due:
@@ -1946,7 +1937,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-6"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-7"}
 
 
 @app.get("/api/book")
@@ -2491,7 +2482,7 @@ function journal(){
     <p class="note">Bid now ${r.liveMark==null?"—":money(r.liveMark)}${r.markNote?" · "+r.markNote:""}</p>
     <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.liveMark==null?r.takeProfit:r.liveMark}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`).join("") : `<p class="empty">Nothing in the server book. A hurdle name is written when the cash session is open. A name under the hurdle is written only if you take it.</p>`;
   const closedHtml = closed.slice(0,30).map(r => `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(r.realizedReturn||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pct(r.realizedReturn||0,1)} · ${money(dollars(r.debit, r.realizedReturn||0))}</p></div><p class="note">Paid ${money(r.debit)} · sold ${money(r.exitDebit||0)} · ${r.closeReason||"closed"}</p></article>`).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">The book is on the server. Take a name under the hurdle and it is recorded with its target. The bid on the next chain updates the mark. It locks when the bid reaches the target or the hold ends. Later learning does not change a locked number.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">The chain is read every minute. An open trade closes when that read's bid reaches the sell target. A locked result is not rewritten.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
@@ -2580,7 +2571,7 @@ function bind(){
 $("sound").onclick = () => { soundOn = !soundOn; paint(); };
 $("scan").onclick = () => run(true);
 document.body.addEventListener("pointerdown", () => { armed = true; }, {once:false});
-setInterval(() => { if (!busy) run(false); }, 60000);
+setInterval(() => { if (!busy) run(true); }, 60000);
 fetch("/api/book").then(r => r.ok ? r.json() : null).then(data => { if (data && Array.isArray(data.rows)) { book = data; if (!busy) paint(); } }).catch(() => {});
 run(true);
 </script>
