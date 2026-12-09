@@ -1839,10 +1839,13 @@ def _keep_entry(base, incoming):
         out["closedTs"] = incoming.get("closedTs")
         out["closeReason"] = incoming.get("closeReason")
         out["liveMark"] = incoming.get("liveMark", base.get("liveMark"))
+        out["profitLoss"] = incoming.get("profitLoss", base.get("profitLoss"))
         out["markNote"] = ""
         return out
     if incoming.get("liveMark") is not None:
         out["liveMark"] = incoming["liveMark"]
+    if incoming.get("profitLoss") is not None:
+        out["profitLoss"] = incoming["profitLoss"]
     if "markNote" in incoming:
         out["markNote"] = incoming.get("markNote") or ""
     if out.get("entryBid") is None and incoming.get("entryBid") is not None:
@@ -1988,6 +1991,7 @@ def _lock_row(row, exit_debit, reason):
     row["status"] = "closed"
     row["exitDebit"] = exit_debit
     row["realizedReturn"] = round((exit_debit - debit) / debit, 3) if debit else 0.0
+    row["profitLoss"] = round((exit_debit - debit) * 100, 2)
     row["closedTs"] = datetime.now(timezone.utc).isoformat()
     row["closeReason"] = reason
     return True
@@ -2016,6 +2020,7 @@ def mark_open(book, tape, session_open):
             continue
         mark = round(total, 2)
         row["liveMark"] = mark
+        row["profitLoss"] = round((mark - float(row.get("debit") or 0)) * 100, 2)
         opened = datetime.fromisoformat(row["ts"])
         if opened.tzinfo is None:
             opened = opened.replace(tzinfo=timezone.utc)
@@ -2307,7 +2312,7 @@ def scan_payload(force=False):
 
 @app.get("/health")
 def health():
-    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-17", "store": "github" if _GH_TOKEN else "local"}
+    return {"status": "ok", "service": "spx-yahoo-15m", "version": "take-18", "store": "github" if _GH_TOKEN else "local"}
 
 
 @app.post("/api/book/merge")
@@ -2927,39 +2932,43 @@ function left(row){
   return m + ":" + String(s).padStart(2, "0");
 }
 
+function pnlOf(paid, mark, stored){
+  if (typeof stored === "number") return stored;
+  if (paid == null || mark == null) return null;
+  return Math.round((mark - paid) * 10000) / 100;
+}
+
 function journal(){
   const open = book.rows.filter(r => r.status==="open");
   const closed = book.rows.filter(r => r.status==="closed");
   const openHtml = open.length ? open.map(r => {
     const now = r.liveMark;
-    const pts = now==null ? null : now - r.debit;
-    const pnl = pts==null ? null : pts * 100;
+    const pnl = pnlOf(r.debit, now, r.profitLoss);
     const tone = pnl==null ? "muted" : pnl>=0 ? "call" : "put";
     return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${tone}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Bid now</span><b>${now==null?"—":money(now)}</b></div>
         <div class="stat"><span>Take profit</span><b class="call">${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>Points</span><b class="${tone}">${pts==null?"—":(pts>=0?"+":"")+pts.toFixed(2)}</b></div>
+        <div class="stat"><span>Profit/loss</span><b class="${tone}">${pnl==null?"—":money(pnl)}</b></div>
       </div>
-      <p class="note">${pnl==null?"No bid yet.":money(pnl)+" on one contract. Points "+(pts>=0?"+":"")+pts.toFixed(2)+", times $100."}</p>
+      <p class="note">${pnl==null?"No bid yet.":"Profit/loss is (bid "+money(now)+" − paid "+money(r.debit)+") × $100."}</p>
       <p class="note">Time left <b data-left="${r.id}">${left(r)}</b> of ${r.durationMin} min</p>
       ${r.markNote?`<p class="note">${r.markNote}</p>`:""}
       <form data-id="${r.id}" class="row" style="margin-top:10px"><label class="muted">Sell price</label><input value="${r.takeProfit}" inputmode="decimal"/><button class="solid" type="submit">Lock sale</button></form></article>`;
   }).join("") : `<p class="empty">Nothing open. Take a name on Trades and it moves here.</p>`;
   const closedHtml = closed.slice(0,30).map(r => {
-    const pnl = (r.exitDebit - r.debit) * 100;
-    const pts = r.exitDebit - r.debit;
-    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${pnl>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${money(pnl)}</p></div>
+    const pnl = pnlOf(r.debit, r.exitDebit, r.profitLoss);
+    return `<article class="card"><div class="between"><h3>${r.label}</h3><p class="${(pnl||0)>=0?"call":"put"}" style="font-family:IBM Plex Mono,monospace">${pnl==null?"—":money(pnl)}</p></div>
       <div class="stats" style="margin-top:10px">
         <div class="stat"><span>Paid</span><b>${money(r.debit)}</b></div>
         <div class="stat"><span>Sold</span><b>${money(r.exitDebit||0)}</b></div>
         <div class="stat"><span>Take profit</span><b>${money(r.takeProfit)}</b></div>
-        <div class="stat"><span>Points</span><b class="${pnl>=0?"call":"put"}">${pts>=0?"+":""}${pts.toFixed(2)}</b></div>
+        <div class="stat"><span>Profit/loss</span><b class="${(pnl||0)>=0?"call":"put"}">${pnl==null?"—":money(pnl)}</b></div>
       </div>
-      <p class="note">${money(pnl)} on one contract. Sold ${money(r.exitDebit||0)} against paid ${money(r.debit)}. ${r.closeReason||"closed"}</p></article>`;
+      <p class="note">${pnl==null?"":"Profit/loss is (sold "+money(r.exitDebit||0)+" − paid "+money(r.debit)+") × $100. "}${r.closeReason||"closed"}</p></article>`;
   }).join("");
-  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. Bid now is what a later chain will pay. Points are bid minus paid. Dollars are that times $100, one contract.</p>
+  return `<h2 class="page">Journal</h2><p class="muted">Taken names leave Trades and stay here. Profit/loss is the bid you can sell at, minus what you paid, times $100 for one contract.</p>
     <h2>Open · ${open.length}</h2>${openHtml}<h2>Closed · ${closed.length}</h2>${closedHtml}`;
 }
 
